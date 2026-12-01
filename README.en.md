@@ -37,13 +37,15 @@ Built for DSH **0.2.2-rc.5** (the web client and the desktop app alike); on an o
 The plugin is published on GitHub only; it installs like any other GitHub plugin.
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.0.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.0.1
 dsh --profile <profile> --dump-config   # optional: confirm chameleon-session-delete is in the tree
 ```
 
-**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.0.0` into "Package name or URL" → "Install" → restart DSH.
+**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.0.1` into "Package name or URL" → "Install" → restart DSH.
 
 **Upgrading**: in the UI, uninstall and install the new version (the install dialog says so itself: there is no automatic update yet); on the command line, run `add` again with the new version — as long as the package name is unchanged, pnpm replaces the version.
+
+**v2.0.1**: documentation only (install address and credits); the code is identical to v2.0.0, so an existing v2.0.0 install only needs the tag swapped — behaviour does not change.
 
 **Uninstall**
 

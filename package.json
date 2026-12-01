@@ -1,6 +1,6 @@
 {
   "name": "@sukjg1052/dsh-plugin-session-delete",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Delete sessions of a DeepSeek Harness profile from the UI: header danger button + session-row menu item with a risk-consent dialog; host endpoint + tool delete the log, projection cache, workspace accounting, subagent tree and scheduled tasks. Built for DSH 0.2.2-rc.5 (web and the desktop client alike).",
   "type": "module",
   "license": "MIT",
