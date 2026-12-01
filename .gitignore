@@ -1,0 +1,5 @@
+# Local build/test output — never shipped, never committed.
+node_modules/
+.tmp-test/
+.tmp-verify/
+*.log

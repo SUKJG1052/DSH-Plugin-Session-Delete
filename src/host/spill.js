@@ -1,0 +1,46 @@
+/**
+ * Tool-output spill files.
+ *
+ * DSH persists oversized tool output under `<spill root>/session-<sha256(id)[0..12]>`
+ * and only reclaims it after `cleanupPeriodDays`, so a deleted session would leave
+ * its temporary output behind. The spill root comes from the `spillStore` service
+ * when present; `%TEMP%/dsh-spill-*` roots are also swept, because the backend
+ * mints a fresh root per launch.
+ */
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { readDirSafe, sha256Hex, sessionIdVariants } from './util.js'
+
+const SPILL_ROOT_RE = /^dsh-spill-[A-Za-z0-9]{6}$/
+
+export function removeSpillDirs(ctx, sessionId) {
+  const hashes = [...new Set(sessionIdVariants(sessionId).map((variant) => sha256Hex(variant).slice(0, 12)))]
+  const roots = new Set()
+  try {
+    const store = ctx.get('spillStore')
+    if (store && typeof store.root === 'string') roots.add(store.root)
+  } catch {
+    /* service unavailable: the temp scan below still applies */
+  }
+  const temp = os.tmpdir()
+  for (const entry of readDirSafe(temp)) {
+    if (entry.isDirectory() && SPILL_ROOT_RE.test(entry.name)) roots.add(path.join(temp, entry.name))
+  }
+
+  let removed = 0
+  for (const root of roots) {
+    for (const hash of hashes) {
+      const dir = path.join(root, `session-${hash}`)
+      try {
+        if (fs.statSync(dir).isDirectory()) {
+          fs.rmSync(dir, { recursive: true, force: true })
+          removed += 1
+        }
+      } catch {
+        /* absent */
+      }
+    }
+  }
+  return removed
+}

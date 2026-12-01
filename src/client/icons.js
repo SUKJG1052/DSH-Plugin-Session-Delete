@@ -1,0 +1,36 @@
+/**
+ * Icon components.
+ *
+ * DSH 0.2.x renamed the primitives icon set (`…16` → `…Regular` / `…Medium`), so
+ * the trash glyph is resolved through a fallback chain at load time; a runtime
+ * that ships none of them still gets a working button because of the inline SVG
+ * below. Never throw on an undefined icon — a missing glyph must not take the
+ * whole slot down.
+ */
+import React from 'react'
+import {
+  IconTrashOutlineRegular,
+  IconTrashOutlineMedium,
+  IconTrashOutline16,
+} from '@deepseek-ai/dsh-client-ui-primitives'
+
+const h = React.createElement
+
+function InlineTrashIcon({ size = 16 }) {
+  return h('svg', {
+    viewBox: '0 0 16 16',
+    width: size,
+    height: size,
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+  },
+    h('path', { d: 'M1.28149 3.88831H14.7187' }),
+    h('path', { d: 'M5.41602 3.88833V2.47962C5.41602 2.29282 5.52492 2.11366 5.71876 1.98157C5.9126 1.84948 6.17551 1.77527 6.44964 1.77527H9.55053C9.82466 1.77527 10.0876 1.84948 10.2814 1.98157C10.4753 2.11366 10.5842 2.29282 10.5842 2.47962V3.88833' }),
+    h('path', { d: 'M2.57349 3.88831L3.19366 13.2943C3.21937 13.5502 3.33952 13.7872 3.53065 13.9593C3.72178 14.1313 3.97016 14.2259 4.22729 14.2246H11.7728C12.0299 14.2259 12.2783 14.1313 12.4694 13.9593C12.6605 13.7872 12.7807 13.5502 12.8064 13.2943L13.4266 3.88831' }),
+    h('path', { d: 'M6.44946 6.98926V11.1238' }),
+    h('path', { d: 'M9.55054 6.98926V11.1238' })
+  )
+}
+
+export const TrashIcon = IconTrashOutlineRegular || IconTrashOutlineMedium || IconTrashOutline16 || InlineTrashIcon

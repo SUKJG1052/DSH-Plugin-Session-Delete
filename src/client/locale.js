@@ -1,0 +1,100 @@
+/**
+ * Copy + locale plumbing.
+ *
+ * The dictionaries are registered with the client `locale` service under our
+ * namespace; slot entries declare `locale: NS` so the renderer hands each
+ * component a live `t` seat. A composition without the service still renders:
+ * `translate()` falls back to the dictionaries, chosen by browser language, and
+ * `useLocaleRevision()` re-renders when the service arrives late or the user
+ * switches language.
+ */
+import React from 'react'
+
+const { useState, useEffect } = React
+
+export const NS = 'session-delete'
+
+export const zh = {
+  'dialog.title': '删除会话',
+  'dialog.cancel': '取消',
+  'dialog.confirm': '删除',
+  'dialog.confirming': '删除中…',
+  'dialog.deleting': '正在删除…',
+  'dialog.untitled': '未命名会话',
+  'dialog.session': '会话：',
+  'dialog.sessionId': '序列号：',
+  'dialog.runningWarn': '⚠ 会话正在运行',
+  'dialog.ack': '我已了解后果，确认删除',
+  'dialog.notFoundDesc': '未能在会话列表中找到该会话（可能已被删除或列表尚未刷新），请刷新后重试。',
+  'dialog.runningDesc': '该会话正在运行，删除会立即停止其任务并永久删除，正在进行的操作将中断且无法恢复。',
+  'dialog.deleteDesc': '将永久删除该会话及其本地记录（会话日志、投影缓存、工作区记账，以及本机临时文件与不再被其它会话引用的附件）；此操作不可恢复。',
+  'button.title': '删除会话',
+  'button.titleRunning': '删除会话（运行中，删除将停止任务）',
+  'menu.delete': '删除会话',
+}
+
+export const en = {
+  'dialog.title': 'Delete session',
+  'dialog.cancel': 'Cancel',
+  'dialog.confirm': 'Delete',
+  'dialog.confirming': 'Deleting…',
+  'dialog.deleting': 'Deleting…',
+  'dialog.untitled': 'Untitled session',
+  'dialog.session': 'Session: ',
+  'dialog.sessionId': 'Session ID: ',
+  'dialog.runningWarn': '⚠ Session is running',
+  'dialog.ack': 'I understand the consequences. Confirm deletion',
+  'dialog.notFoundDesc': 'Could not find this session in the session list (it may have been deleted or the list has not refreshed yet). Please refresh and try again.',
+  'dialog.runningDesc': 'This session is running. Deleting it will stop its task immediately and remove it permanently; any work in progress will be interrupted and cannot be recovered.',
+  'dialog.deleteDesc': 'This will permanently delete the session and its local records (session log, projection cache, workspace accounting, this session\'s temporary files and attachments no other session still references). This action cannot be undone.',
+  'button.title': 'Delete session',
+  'button.titleRunning': 'Delete session (running — deleting will stop the task)',
+  'menu.delete': 'Delete session',
+}
+
+/** Module-level handle to the client LocaleRuntime; refreshed by a deferred inject. */
+let service = null
+
+export function localeService() {
+  return service
+}
+
+/** Register our dictionaries when the service exists; a no-op keeps the fallback live. */
+export function adoptLocale(locale, ctx) {
+  if (!locale) return
+  service = locale
+  try {
+    if (typeof locale.register === 'function') {
+      ctx.effect(() => locale.register(NS, { zh, en }))
+    }
+  } catch {
+    /* namespace already registered: keep the existing copy */
+  }
+}
+
+export function fallbackLang() {
+  if (typeof navigator === 'undefined') return 'zh'
+  for (const tag of (navigator.languages || []).concat([navigator.language])) {
+    const primary = String(tag || '').toLowerCase().split('-')[0]
+    if (primary === 'zh' || primary === 'en') return primary
+  }
+  return 'zh'
+}
+
+/** Resolve one key: locale service (ns → ns.zh → common → key) → built-in dict. */
+export function translate(key) {
+  if (service && typeof service.translate === 'function') {
+    const text = service.translate(NS, key)
+    if (typeof text === 'string' && text !== key) return text
+  }
+  return (fallbackLang() === 'en' ? en : zh)[key] || key
+}
+
+/** Re-render on locale snapshot changes (late service arrival, language switch). */
+export function useLocaleRevision() {
+  const [, setRevision] = useState(0)
+  useEffect(() => {
+    if (!service || typeof service.subscribe !== 'function') return undefined
+    return service.subscribe(() => setRevision((value) => value + 1))
+  }, [])
+}
