@@ -1,23 +1,16 @@
 /**
  * Plugin entry (client half).
  *
- * `apply` wires three slots, adopts the locale / sessions / uiWorkspace services
- * (now or whenever they appear) and schedules one delayed stale-state sweep.
- *
- * Slot ids and orders are the shell's contract:
- *   conversation.session.header.actions   order 30   header trash button
- *   shell.overlay                         order 100  the single delete dialog
- *   sidebar.workspaces.session.menu.item  order 500  session-row "…" menu row
- *
- * `inject: ['slots']` only — the other services are optional here (a minimal
- * composition without a sidebar still gets the header button and the dialog),
- * so they are adopted through `ctx.get` / `ctx.inject` instead of gating apply.
- * Slot entries declare `locale: NS` so the renderer injects the `t` seat.
+ * `apply` wires the header button, the single overlay dialog, and the session
+ * context-menu actions (`ctx.contextMenus` for `session` + `sessionHeader`,
+ * falling back to `sidebar.workspaces.session.menu.item` when `contextMenus`
+ * is absent), adopts optional services (`locale`, `sessions`, `uiWorkspace`,
+ * `workspaces`, `contextMenus`) and schedules one delayed stale-state sweep.
  */
-import { DeleteSessionButton, SidebarDeleteMenuItem } from './buttons.js'
+import { DeleteSessionButton, SidebarDeleteMenuItem, registerSessionContextMenus } from './buttons.js'
 import { DeleteSessionDialog } from './dialog.js'
-import { adoptLocale, localeService } from './locale.js'
-import { adoptServices, resolveTargetFromStore } from './services.js'
+import { adoptLocale, localeService, translate } from './locale.js'
+import { adoptServices, isMainSession, pickNextSessionId, resolveTargetFromStore } from './services.js'
 import { scheduleStaleClientStateSweep, clearClientSessionState, sweepStaleClientState } from './storage.js'
 
 const SLOT = 'conversation.session.header.actions'
@@ -32,8 +25,6 @@ const NS = 'session-delete'
 export function apply(ctx) {
   adoptServices(ctx)
 
-  // The locale service drives the zh/en copy. Absent a deferred inject (minimal
-  // compositions), `translate()` falls back to the built-in dictionaries.
   adoptLocale(ctx.get('locale'), ctx)
   if (!localeService()) {
     ctx.inject(['locale'], (scope) => {
@@ -42,6 +33,14 @@ export function apply(ctx) {
   }
 
   const seats = () => (localeService() ? { locale: NS } : {})
+  const t = (key) => {
+    const loc = localeService()
+    if (loc && typeof loc.translate === 'function') {
+      const value = loc.translate(NS, key)
+      if (typeof value === 'string' && value !== key) return value
+    }
+    return translate(key)
+  }
 
   ctx.slots.inject(SLOT, () => ctx.slots.register({
     name: SLOT,
@@ -57,23 +56,38 @@ export function apply(ctx) {
     ...seats(),
   }, DeleteSessionDialog))
 
-  // ui-workspace declares this slot from 0.2.x on; on a runtime without the
-  // declaration the inject simply never fires and the other entry points keep
-  // working.
-  ctx.slots.inject(SIDEBAR_MENU_SLOT, () => ctx.slots.register({
-    name: SIDEBAR_MENU_SLOT,
-    id: SIDEBAR_MENU_ID,
-    order: SIDEBAR_MENU_ORDER,
-    ...seats(),
-  }, SidebarDeleteMenuItem))
+  const contextMenus = ctx.get('contextMenus')
+  if (contextMenus && typeof contextMenus.register === 'function') {
+    registerSessionContextMenus(ctx, ctx.slots, t)
+  } else {
+    // Wait for `contextMenus` in case it activates after us, and mount the
+    // legacy sidebar row slot only when `contextMenus` never becomes active.
+    let modernMounted = false
+    ctx.inject(['contextMenus'], (scope) => {
+      modernMounted = true
+      registerSessionContextMenus(scope, ctx.slots, t)
+    })
+    ctx.slots.inject(SIDEBAR_MENU_SLOT, () => {
+      if (modernMounted || ctx.get('contextMenus')) return () => {}
+      return ctx.slots.register({
+        name: SIDEBAR_MENU_SLOT,
+        id: SIDEBAR_MENU_ID,
+        order: SIDEBAR_MENU_ORDER,
+        ...seats(),
+      }, SidebarDeleteMenuItem)
+    })
+  }
 
-  // Delayed once-per-load sweep: drop localStorage entries of sessions that no
-  // longer exist on the host (deleted by an older version, by hand, or in
-  // another window).
   scheduleStaleClientStateSweep()
 }
 
 export const inject = ['slots']
 
 /** Test-only hook (ignored by the loader): exercises the helpers headlessly. */
-export const __test = { clearClientSessionState, sweepStaleClientState, resolveTargetFromStore }
+export const __test = {
+  clearClientSessionState,
+  sweepStaleClientState,
+  resolveTargetFromStore,
+  isMainSession,
+  pickNextSessionId,
+}

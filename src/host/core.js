@@ -4,9 +4,14 @@
  * Steps, in the order that keeps the live storage services consistent with the
  * on-disk units (a stale in-memory snapshot is what resurrects a session on the
  * next flush):
- *   1. cascade: delete the subagent subtree and the scheduled tasks that target it;
- *   2. stop a live agent (cancel + time-boxed quiescence);
- *   3. flush a live session, then detach it from the store;
+ *   1. cascade: delete the subagent subtree and the scheduled tasks that target
+ *      it;
+ *   2. stop live work: kill owned background jobs (`ctx.jobs`) and cancel the
+ *      live agent (`ctx.agents`), awaiting quiescence;
+ *   3. flush a live session, then release its runtime/persistence/store owners:
+ *      dispose `agent.ctx` / `agent` scope, flush & close open persistence write
+ *      handles (releasing `SessionWriteLease` locks), detach from `ctx.agents`
+ *      and `ctx.sessions`;
  *   4. read the session's attachment references while its log still exists;
  *   5. remove the persisted log directory;
  *   6. drop the projection-cache row (not the grouping authority);
@@ -18,7 +23,7 @@
  *  10. residue: spill dirs, attachments only this session referenced, empty dirs.
  */
 import { setImmediate as tickImmediate } from 'node:timers/promises'
-import { DeleteError, normalizeSessionId, sessionIdVariants } from './util.js'
+import { DeleteError, encodeSegment, normalizeSessionId, sessionIdVariants } from './util.js'
 import { findSessionDirs, removeSessionDirs, sessionAttachmentHashes, sessionLogDirs } from './logs.js'
 import { gcOrphanAttachments, gcSessionAttachments } from './attachments.js'
 import { removeSpillDirs } from './spill.js'
@@ -30,16 +35,50 @@ const STOP_TIMEOUT_MS = 15000
 /** Safety cap on one cascade run, so a pathological graph cannot fan out forever. */
 const MAX_CASCADE_SESSIONS = 200
 
-/** Cancel the owning agent (if any) and wait for it to settle. */
-async function stopAgentIfRunning(ctx, sessionId) {
-  const agents = ctx.get('agents')
-  if (!agents || typeof agents.get !== 'function') return false
-  let agent
+/** Kill any active background jobs owned by `sessionId` via `ctx.jobs`. */
+function stopSessionJobs(ctx, sessionId) {
+  const jobs = ctx.get('jobs')
+  if (!jobs || typeof jobs.list !== 'function' || typeof jobs.kill !== 'function') return 0
+  let killed = 0
   for (const variant of sessionIdVariants(sessionId)) {
-    try { agent = agents.get(variant) } catch { agent = undefined }
-    if (agent) break
+    let listed = []
+    try {
+      listed = jobs.list(variant) || []
+    } catch {
+      listed = []
+    }
+    for (const job of listed) {
+      if (!job || job.owner !== variant) continue
+      if (job.status !== 'running' && job.status !== 'stopping') continue
+      try {
+        if (jobs.kill(job.id, variant, 'session deleted') === 'requested') killed += 1
+      } catch {
+        /* producer cancel failure must not block session deletion */
+      }
+    }
   }
-  if (!agent) return false
+  return killed
+}
+
+/**
+ * Cancel the owning agent (if any), wait for it to settle, and dispose its
+ * runtime scope & registry entry so `agentLoop` closes its write handle and
+ * releases `SessionWriteLease`.
+ */
+async function stopAndDisposeAgentIfLive(ctx, sessionId) {
+  const agents = ctx.get('agents')
+  if (!agents || typeof agents.get !== 'function') return { stopped: false, agentDisposed: false }
+  let agent = null
+  let matchedId = null
+  for (const variant of sessionIdVariants(sessionId)) {
+    try { agent = agents.get(variant) } catch { agent = null }
+    if (agent) {
+      matchedId = variant
+      break
+    }
+  }
+  if (!agent) return { stopped: false, agentDisposed: false }
+
   if (typeof agent.cancel === 'function') {
     try { agent.cancel({ kind: 'user' }) } catch { /* agent may already be settling */ }
   }
@@ -50,10 +89,51 @@ async function stopAgentIfRunning(ctx, sessionId) {
         new Promise((resolve) => setTimeout(resolve, STOP_TIMEOUT_MS)),
       ])
     } catch {
-      /* proceed: the log deletion is authoritative anyway */
+      /* proceed: scope disposal and log removal follow */
     }
   }
-  return true
+
+  let agentDisposed = false
+  // Dispose the agent's scope if exposed (triggers AgentLoop's teardown & lease release).
+  try {
+    const scope = agent.scope
+    if (scope && typeof scope.dispose === 'function') {
+      await Promise.race([
+        scope.dispose(),
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ])
+      agentDisposed = true
+    } else if (agent.ctx && agent.ctx.fiber && typeof agent.ctx.fiber.dispose === 'function') {
+      await Promise.race([
+        agent.ctx.fiber.dispose(),
+        new Promise((resolve) => setTimeout(resolve, 5000)),
+      ])
+      agentDisposed = true
+    }
+  } catch {
+    /* best-effort scope disposal */
+  }
+
+  // Ensure the agent registry entry is also detached if still present.
+  try {
+    const store = agents.store
+    if (store && typeof store.get === 'function' && matchedId) {
+      const entry = store.get(matchedId)
+      if (entry !== undefined) {
+        if (typeof agents.detachEntered === 'function') {
+          agents.detachEntered(entry)
+          agentDisposed = true
+        } else if (typeof store.delete === 'function') {
+          store.delete(matchedId)
+          agentDisposed = true
+        }
+      }
+    }
+  } catch {
+    /* best-effort registry cleanup */
+  }
+
+  return { stopped: true, agentDisposed }
 }
 
 /** Drain pending writes while the session is still alive. */
@@ -79,8 +159,7 @@ async function flushSessionIfLive(ctx, sessionId) {
 
 /**
  * Remove the session from the in-memory store so host lists stop returning it and
- * no later flush can re-materialize its files. The store has no public remove
- * API; `detachEntered` is the store's own teardown path.
+ * `session/disposed` fires (closing any open persistence write handle & lease).
  */
 function detachLiveSession(ctx, sessionId) {
   const sessions = ctx.get('sessions')
@@ -123,24 +202,34 @@ export async function deleteSessionCore(ctx, rawId, options = {}) {
     throw new DeleteError(`invalid session id: ${String(rawId).slice(0, 80)}`, 400)
   }
   if (visited.has(sessionId)) {
-    return { ok: true, duplicate: true, sessionId, cascade: { subagents: 0, schedules: 0, childSessions: 0 } }
+    return { ok: true, duplicate: true, sessionId, cascade: { subagents: 0, schedules: 0, childSessions: 0, deletedChildIds: [] } }
   }
   visited.add(sessionId)
 
   // 1. Cascade first: children and scheduled tasks belong to this session.
-  const cascade = { subagents: 0, schedules: 0, childSessions: 0 }
+  const cascade = { subagents: 0, schedules: 0, childSessions: 0, deletedChildIds: [] }
   if (cascadeEnabled && visited.size < MAX_CASCADE_SESSIONS) {
-    const subtree = await cleanupSubagents(ctx, sessionId, (childId) =>
-      deleteSessionCore(ctx, childId, { visited, cascade: false }))
+    const subtree = await cleanupSubagents(ctx, sessionId, async (childId) => {
+      const childResult = await deleteSessionCore(ctx, childId, { visited, cascade: false })
+      if (childResult && childResult.ok && !childResult.duplicate) {
+        cascade.deletedChildIds.push(childResult.sessionId || childId)
+      }
+      return childResult
+    })
     cascade.subagents = subtree.subagents
     cascade.childSessions = subtree.childSessions
   }
   cascade.schedules = await cleanupSchedules(ctx, sessionId)
 
-  // 2-3. Stop, flush, detach.
-  const stopped = await stopAgentIfRunning(ctx, sessionId)
+  // 2-3. Stop jobs + agent, flush, dispose scope, detach live session.
+  const jobsStopped = stopSessionJobs(ctx, sessionId)
+  const { stopped, agentDisposed } = await stopAndDisposeAgentIfLive(ctx, sessionId)
   const flushed = await flushSessionIfLive(ctx, sessionId)
   const detached = detachLiveSession(ctx, sessionId)
+
+  // Give async session/disposed writer.close() listeners a microtask/tick to settle
+  // so SessionWriteLease releases before directory removal.
+  if (detached || agentDisposed) await tickImmediate()
 
   // 4. Attachment references, read while the log still exists.
   let attachmentHashes = null
@@ -171,7 +260,7 @@ export async function deleteSessionCore(ctx, rawId, options = {}) {
   const workspaceRemoved = await cleanupWorkspaceAccounting(ctx, sessionId)
 
   const dirRemoved = firstDirRemoved || secondDirRemoved || thirdDirRemoved
-  if (!dirRemoved && !projRemoved && !workspaceRemoved) {
+  if (!dirRemoved && !projRemoved && !workspaceRemoved && !detached && !stopped) {
     throw new DeleteError(`session not found: ${sessionId}`, 404)
   }
 
@@ -187,6 +276,8 @@ export async function deleteSessionCore(ctx, rawId, options = {}) {
     ok: true,
     sessionId,
     stopped,
+    jobsStopped,
+    agentDisposed,
     flushed,
     detached,
     cascade,
@@ -238,9 +329,15 @@ export async function listSessions(ctx) {
   return sessions
 }
 
-/** Whether a session id still exists on disk (either spelling). */
+/** Whether a session id still exists on disk (encoded path segment, either spelling). */
 function existsOnDisk(storedNames, id) {
-  return sessionIdVariants(id).some((variant) => storedNames.has(variant))
+  return sessionIdVariants(id).some((variant) => {
+    try {
+      return storedNames.has(encodeSegment(variant))
+    } catch {
+      return false
+    }
+  })
 }
 
 /**
@@ -262,8 +359,7 @@ export async function sweepOrphans(ctx, { dryRun = true, attachments = false } =
 
   const stored = new Set()
   for (const entry of sessionLogDirs()) stored.add(entry.name)
-  const sessionLogDirsOf = () => stored
-  if (sessionLogDirsOf().size === 0) {
+  if (stored.size === 0) {
     report.skipped = true
     report.reason = 'no session log directories found'
     return report

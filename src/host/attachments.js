@@ -16,6 +16,7 @@ import {
   ATTACHMENT_MIN_AGE_MS,
   REFERENCE_SCAN_BUDGET_MS,
   attachmentsRoot,
+  encodeSegment,
   readDirSafe,
   sessionIdVariants,
 } from './util.js'
@@ -109,7 +110,11 @@ export function gcSessionAttachments(sessionId, hashes) {
   if (!hashes || hashes.size === 0) return result
   let referenced
   try {
-    referenced = referencedAttachmentHashes(sessionIdVariants(sessionId), REFERENCE_SCAN_BUDGET_MS)
+    const excludeNames = []
+    for (const variant of sessionIdVariants(sessionId)) {
+      try { excludeNames.push(encodeSegment(variant)) } catch { /* skip empty */ }
+    }
+    referenced = referencedAttachmentHashes(excludeNames, REFERENCE_SCAN_BUDGET_MS)
   } catch {
     result.skipped = true
     return result

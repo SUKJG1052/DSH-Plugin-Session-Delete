@@ -5,21 +5,21 @@
  *                            (`conversation.session.header.actions`, order 30);
  *                            reads the row's running state from the sessions store
  *                            so the tooltip can warn before the click.
- *   SidebarDeleteMenuItem  — the sidebar session-row "…" menu row
- *                            (`sidebar.workspaces.session.menu.item`, order 500,
- *                            below the shipped pin 100 / rename 200 / fork 300 /
- *                            archive 400); the slot hands it the row's sessionId
- *                            and the `useMenuOpenState` hook that dismisses it.
- *
- * Neither one deletes: both dispatch `chameleon:delete-session`, so opening the
- * dialog from the sidebar never switches the conversation, and the confirm step
- * lives in exactly one place.
+ *   registerSessionMenus   — registers structured actions via `ctx.contextMenus`
+ *                            for both `session` (sidebar row "…" & right-click,
+ *                            header breadcrumb right-click, order 700 after Archive)
+ *                            and `sessionHeader` (header "…" menu, order 700),
+ *                            plus `contextMenu.icon` (`chameleon.session-delete`).
+ *   SidebarDeleteMenuItem  — legacy `sidebar.workspaces.session.menu.item` fallback
+ *                            when `ctx.contextMenus` is unavailable (older or
+ *                            minimal compositions).
  */
 import React from 'react'
 import { MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
 import { EVENT } from './api.js'
-import { TrashIcon } from './icons.js'
+import { ContextMenuTrashIcon, TrashIcon } from './icons.js'
 import { translate, useLocaleRevision } from './locale.js'
+import { sessionsService } from './services.js'
 
 const { createElement: h, useCallback } = React
 
@@ -38,6 +38,28 @@ const btnStyle = {
   flex: 'none',
 }
 
+function dispatchDeleteEvent(sessionId, title, running) {
+  window.dispatchEvent(new CustomEvent(EVENT, {
+    detail: {
+      sessionId,
+      title: title || null,
+      running: Boolean(running),
+    },
+  }))
+}
+
+function lookupRunningState(sessionId) {
+  try {
+    const service = sessionsService()
+    const byId = service && service.list && typeof service.list.getSnapshot === 'function'
+      ? service.list.getSnapshot().byId
+      : null
+    return Boolean(byId && byId[sessionId] && byId[sessionId].running === true)
+  } catch {
+    return false
+  }
+}
+
 export function DeleteSessionButton(props) {
   const { sessionId, useSessions } = props
   const t = (props && props.t) || translate
@@ -47,13 +69,7 @@ export function DeleteSessionButton(props) {
   const running = summary ? summary.running === true : false
 
   const openDialog = useCallback(() => {
-    window.dispatchEvent(new CustomEvent(EVENT, {
-      detail: {
-        sessionId,
-        title: summary && summary.title ? summary.title : null,
-        running,
-      },
-    }))
+    dispatchDeleteEvent(sessionId, summary && (summary.title || summary.displayTitle), running)
   }, [sessionId, summary, running])
 
   return h('button', {
@@ -70,17 +86,13 @@ export function SidebarDeleteMenuItem(props) {
   useLocaleRevision()
   const sessionId = props && props.sessionId ? props.sessionId : null
   const title = props && props.displayTitle ? props.displayTitle : null
-  // Supplied by the slot's hook context; absent when a composition declares the
-  // slot without the menu-open hook.
   const useMenuOpenState = props && typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState : null
   const menuState = useMenuOpenState ? useMenuOpenState() : null
   const setMenuOpen = menuState && typeof menuState[1] === 'function' ? menuState[1] : null
 
   const onSelect = useCallback(() => {
     if (setMenuOpen) setMenuOpen(false)
-    window.dispatchEvent(new CustomEvent(EVENT, {
-      detail: { sessionId, title, running: false },
-    }))
+    dispatchDeleteEvent(sessionId, title, lookupRunningState(sessionId))
   }, [sessionId, title, setMenuOpen])
 
   return h(MenuItemButton, {
@@ -89,4 +101,57 @@ export function SidebarDeleteMenuItem(props) {
     separatorBefore: true,
     onSelect,
   }, t('menu.delete'))
+}
+
+const CONTEXT_MENU_ICON_KEY = 'chameleon.session-delete'
+
+/** Register structured `session` and `sessionHeader` context-menu actions. */
+export function registerSessionContextMenus(scope, slots, t) {
+  const menus = scope.contextMenus
+  if (!menus || typeof menus.register !== 'function') return
+
+  if (slots && typeof slots.inject === 'function') {
+    slots.inject('contextMenu.icon', () => slots.register({
+      name: 'contextMenu.icon',
+      key: CONTEXT_MENU_ICON_KEY,
+    }, ContextMenuTrashIcon))
+  }
+
+  const locale = scope.get && scope.get('locale')
+  const observe = () => (locale ? [locale] : [])
+
+  scope.effect(() => menus.register({
+    id: 'chameleon.session.delete',
+    target: 'session',
+    order: 700,
+    observe,
+    resolve: (target) => [{
+      id: 'delete',
+      label: t('menu.delete'),
+      icon: { key: CONTEXT_MENU_ICON_KEY },
+      danger: true,
+      separatorBefore: true,
+      afterContent: true,
+      run: () => {
+        dispatchDeleteEvent(target.sessionId, target.displayTitle, lookupRunningState(target.sessionId))
+      },
+    }],
+  }), 'session-delete: session context menu')
+
+  scope.effect(() => menus.register({
+    id: 'chameleon.sessionHeader.delete',
+    target: 'sessionHeader',
+    order: 700,
+    observe,
+    resolve: (target) => [{
+      id: 'delete',
+      label: t('menu.delete'),
+      icon: { key: CONTEXT_MENU_ICON_KEY },
+      danger: true,
+      separatorBefore: true,
+      run: () => {
+        dispatchDeleteEvent(target.sessionId, null, lookupRunningState(target.sessionId))
+      },
+    }],
+  }), 'session-delete: sessionHeader context menu')
 }

@@ -34,3 +34,8 @@ function InlineTrashIcon({ size = 16 }) {
 }
 
 export const TrashIcon = IconTrashOutlineRegular || IconTrashOutlineMedium || IconTrashOutline16 || InlineTrashIcon
+
+/** Wrapper for `contextMenu.icon` slot (receives `{ icon }` owner props). */
+export function ContextMenuTrashIcon() {
+  return h(TrashIcon, { size: 16 })
+}

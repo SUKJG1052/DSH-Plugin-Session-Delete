@@ -93,7 +93,7 @@ export function apply(ctx) {
           `Deleted ${sessionId}.`,
           `Cascade: subagents=${result.cascade.subagents}, childSessions=${result.cascade.childSessions}, schedules=${result.cascade.schedules}`,
           `Storage: log=${result.dirRemoved}, projcache=${result.projRemoved}, workspace=${result.workspaceRemoved}`,
-          `Agent: stopped=${result.stopped}, flushed=${result.flushed}, detached=${result.detached}`,
+          `Agent: stopped=${result.stopped}, jobsStopped=${result.jobsStopped}, disposed=${result.agentDisposed}, flushed=${result.flushed}, detached=${result.detached}`,
           `Residue: spill=${result.spillRemoved}, attachments=${attachments}, emptyDirs=${result.emptyDirsRemoved}`,
         ].join('\n')
       } catch (error) {

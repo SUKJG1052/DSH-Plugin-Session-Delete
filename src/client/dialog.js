@@ -1,17 +1,26 @@
 /**
  * The one delete confirmation dialog, rendered as a `shell.overlay` occupant.
  *
- * It is state-driven, not prop-driven: both entry points dispatch
- * `chameleon:delete-session` with `{sessionId, title, running}`, and this
- * component owns the target, the mandatory acknowledgement checkbox, the busy
- * state and the error line. Deleting is never implicit — the confirm button
- * stays disabled until the checkbox is ticked.
+ * It is state-driven, not prop-driven: the header button and context-menu
+ * contributions dispatch `chameleon:delete-session` with `{sessionId, title, running}`,
+ * and this component owns target resolution, mandatory acknowledgement, busy
+ * state, and post-delete navigation via public `sessions.list` (`retainedBy.mainView`)
+ * and `uiWorkspace.openSession` / `uiWorkspace.startSession`.
  */
 import React from 'react'
-import { Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { API_DELETE, API_LIST, EVENT } from './api.js'
 import { translate, useLocaleRevision } from './locale.js'
-import { resolveTargetFromStore, normalizeTitle, stripForkSuffix, sessionsService, uiWorkspaceService } from './services.js'
+import {
+  contextMenusService,
+  isMainSession,
+  normalizeTitle,
+  pickNextSessionId,
+  resolveTargetFromStore,
+  sessionsService,
+  stripForkSuffix,
+  uiWorkspaceService,
+  workspacesService,
+} from './services.js'
 import { clearClientSessionState } from './storage.js'
 
 const { createElement: h, useState, useEffect, useCallback } = React
@@ -160,24 +169,35 @@ export function DeleteSessionDialog(props) {
         if (!response.ok || !data.ok) {
           throw new Error(data.error || `delete failed (HTTP ${response.status})`)
         }
-        // Deleted: refresh the sidebar in place (no page reload), and if the
-        // current session was the target, open the first remaining one.
         const service = sessionsService()
         const workspace = uiWorkspaceService()
-        let deletedCurrent = false
+        const wsListService = workspacesService()
+        const menuService = contextMenusService()
+        let beforeSnapshot = null
         try {
-          if (workspace && workspace.mainReference && workspace.mainReference.sessionId !== undefined) {
-            deletedCurrent = workspace.mainReference.sessionId === target.sessionId
-          } else if (service && service.list && typeof service.list.getSnapshot === 'function') {
-            const snapshot = service.list.getSnapshot()
-            deletedCurrent = Boolean(snapshot) && snapshot.current === target.sessionId
+          beforeSnapshot = service && service.list && typeof service.list.getSnapshot === 'function'
+            ? service.list.getSnapshot()
+            : null
+        } catch {
+          beforeSnapshot = null
+        }
+        const deletedCurrent = isMainSession(target.sessionId, beforeSnapshot, workspace)
+
+        setTarget(null)
+        try { clearClientSessionState(target.sessionId) } catch { /* best-effort */ }
+        if (Array.isArray(data.cascade && data.cascade.deletedChildIds)) {
+          for (const childId of data.cascade.deletedChildIds) {
+            try { clearClientSessionState(childId) } catch { /* best-effort */ }
+          }
+        }
+        try {
+          if (menuService && typeof menuService.notify === 'function') {
+            menuService.notify(t('toast.deleted'), true)
           }
         } catch {
-          /* selection unknown: keep the current view */
+          /* notice is best-effort */
         }
-        setTarget(null)
-        // Drafts and per-session layout would otherwise outlive the deletion.
-        try { clearClientSessionState(target.sessionId) } catch { /* best-effort */ }
+
         let done = null
         try {
           if (service) {
@@ -193,12 +213,19 @@ export function DeleteSessionDialog(props) {
             const snapshot = service && service.list && typeof service.list.getSnapshot === 'function'
               ? service.list.getSnapshot()
               : null
-            const next = snapshot && Array.isArray(snapshot.ids)
-              ? snapshot.ids.find((id) => id !== target.sessionId)
-              : null
-            if (workspace && typeof workspace.openSession === 'function') {
-              if (next) workspace.openSession(next)
-              else if (typeof workspace.clearMain === 'function') workspace.clearMain()
+            let archivedIds = []
+            try {
+              archivedIds = wsListService && wsListService.list && typeof wsListService.list.getSnapshot === 'function'
+                ? wsListService.list.getSnapshot().archivedSessionIds
+                : []
+            } catch {
+              archivedIds = []
+            }
+            const next = pickNextSessionId(target.sessionId, snapshot, archivedIds)
+            if (workspace) {
+              if (next && typeof workspace.openSession === 'function') workspace.openSession(next)
+              else if (!next && typeof workspace.startSession === 'function') workspace.startSession()
+              else if (!next && typeof workspace.clearMain === 'function') workspace.clearMain()
             } else if (next && service && typeof service.open === 'function') {
               service.open(next)
             }
@@ -212,7 +239,7 @@ export function DeleteSessionDialog(props) {
         setBusy(false)
         setError(reason && reason.message ? reason.message : String(reason))
       })
-  }, [busy, acknowledged, target])
+  }, [busy, acknowledged, target, t])
 
   if (!target) return null
 

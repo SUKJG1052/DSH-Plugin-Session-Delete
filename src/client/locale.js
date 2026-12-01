@@ -26,11 +26,12 @@ export const zh = {
   'dialog.runningWarn': '⚠ 会话正在运行',
   'dialog.ack': '我已了解后果，确认删除',
   'dialog.notFoundDesc': '未能在会话列表中找到该会话（可能已被删除或列表尚未刷新），请刷新后重试。',
-  'dialog.runningDesc': '该会话正在运行，删除会立即停止其任务并永久删除，正在进行的操作将中断且无法恢复。',
-  'dialog.deleteDesc': '将永久删除该会话及其本地记录（会话日志、投影缓存、工作区记账，以及本机临时文件与不再被其它会话引用的附件）；此操作不可恢复。',
+  'dialog.runningDesc': '该会话正在运行，删除会立即停止其任务（含关联子智能体与后台任务）并永久删除，正在进行的操作将中断且无法恢复。',
+  'dialog.deleteDesc': '将永久删除该会话及其本地记录（会话日志、投影缓存、工作区记账、子智能体、定时任务，以及本机临时文件与不再被其它会话引用的附件）；此操作不可恢复。',
   'button.title': '删除会话',
   'button.titleRunning': '删除会话（运行中，删除将停止任务）',
   'menu.delete': '删除会话',
+  'toast.deleted': '会话已永久删除',
 }
 
 export const en = {
@@ -45,11 +46,12 @@ export const en = {
   'dialog.runningWarn': '⚠ Session is running',
   'dialog.ack': 'I understand the consequences. Confirm deletion',
   'dialog.notFoundDesc': 'Could not find this session in the session list (it may have been deleted or the list has not refreshed yet). Please refresh and try again.',
-  'dialog.runningDesc': 'This session is running. Deleting it will stop its task immediately and remove it permanently; any work in progress will be interrupted and cannot be recovered.',
-  'dialog.deleteDesc': 'This will permanently delete the session and its local records (session log, projection cache, workspace accounting, this session\'s temporary files and attachments no other session still references). This action cannot be undone.',
+  'dialog.runningDesc': 'This session is running. Deleting it will stop its task (including subagents and background jobs) immediately and remove it permanently; any work in progress will be interrupted and cannot be recovered.',
+  'dialog.deleteDesc': 'This will permanently delete the session and its local records (session log, projection cache, workspace accounting, subagents, scheduled tasks, temporary files and attachments no other session still references). This action cannot be undone.',
   'button.title': 'Delete session',
   'button.titleRunning': 'Delete session (running — deleting will stop the task)',
   'menu.delete': 'Delete session',
+  'toast.deleted': 'Session permanently deleted',
 }
 
 /** Module-level handle to the client LocaleRuntime; refreshed by a deferred inject. */

@@ -29,18 +29,19 @@ window.__ModuleLoader__.load({
    *
    * The host registers them through `connection.fetch.register` (DSH 0.2.2-rc.5
    * gateway), which serves everything under `/api/<namespace>.<method>`. Paths are
-   * absolute here on purpose: a relative `api/…` would resolve against whatever
-   * the shell's current route is.
+   * document-relative here on purpose: DSH mounts web apps at a document base
+   * (including reverse-proxy subpaths), so `api/...` resolves against the shell
+   * document base without leaking out of subpath mounts.
    */
-  const API_LIST = '/api/chameleon.session.list'
-  const API_DELETE = '/api/chameleon.session.delete'
+  const API_LIST = 'api/chameleon.session.list'
+  const API_DELETE = 'api/chameleon.session.delete'
 
   /**
    * In-page channel between the entry points and the single delete dialog: both
-   * the header button and the sidebar row dispatch it, the `shell.overlay`
-   * occupant listens. Going through an event (instead of shared state) is what
-   * keeps the sidebar menu from switching the conversation when it opens the
-   * dialog.
+   * the header button and the context-menu / sidebar entries dispatch it, and the
+   * `shell.overlay` occupant listens. Going through an event (instead of shared
+   * state) keeps menu triggers from switching the active conversation when opening
+   * the dialog.
    */
   const EVENT = 'chameleon:delete-session'
     Object.assign(exports, { API_LIST: API_LIST, API_DELETE: API_DELETE, EVENT: EVENT })
@@ -80,7 +81,12 @@ window.__ModuleLoader__.load({
   }
 
   const TrashIcon = IconTrashOutlineRegular || IconTrashOutlineMedium || IconTrashOutline16 || InlineTrashIcon
-    Object.assign(exports, { TrashIcon: TrashIcon })
+
+  /** Wrapper for `contextMenu.icon` slot (receives `{ icon }` owner props). */
+  function ContextMenuTrashIcon() {
+    return h(TrashIcon, { size: 16 })
+  }
+    Object.assign(exports, { TrashIcon: TrashIcon, ContextMenuTrashIcon: ContextMenuTrashIcon })
     })
 
     // ---- src/client/locale.js ------------------------------------------------------
@@ -113,11 +119,12 @@ window.__ModuleLoader__.load({
     'dialog.runningWarn': '⚠ 会话正在运行',
     'dialog.ack': '我已了解后果，确认删除',
     'dialog.notFoundDesc': '未能在会话列表中找到该会话（可能已被删除或列表尚未刷新），请刷新后重试。',
-    'dialog.runningDesc': '该会话正在运行，删除会立即停止其任务并永久删除，正在进行的操作将中断且无法恢复。',
-    'dialog.deleteDesc': '将永久删除该会话及其本地记录（会话日志、投影缓存、工作区记账，以及本机临时文件与不再被其它会话引用的附件）；此操作不可恢复。',
+    'dialog.runningDesc': '该会话正在运行，删除会立即停止其任务（含关联子智能体与后台任务）并永久删除，正在进行的操作将中断且无法恢复。',
+    'dialog.deleteDesc': '将永久删除该会话及其本地记录（会话日志、投影缓存、工作区记账、子智能体、定时任务，以及本机临时文件与不再被其它会话引用的附件）；此操作不可恢复。',
     'button.title': '删除会话',
     'button.titleRunning': '删除会话（运行中，删除将停止任务）',
     'menu.delete': '删除会话',
+    'toast.deleted': '会话已永久删除',
   }
 
   const en = {
@@ -132,11 +139,12 @@ window.__ModuleLoader__.load({
     'dialog.runningWarn': '⚠ Session is running',
     'dialog.ack': 'I understand the consequences. Confirm deletion',
     'dialog.notFoundDesc': 'Could not find this session in the session list (it may have been deleted or the list has not refreshed yet). Please refresh and try again.',
-    'dialog.runningDesc': 'This session is running. Deleting it will stop its task immediately and remove it permanently; any work in progress will be interrupted and cannot be recovered.',
-    'dialog.deleteDesc': 'This will permanently delete the session and its local records (session log, projection cache, workspace accounting, this session\'s temporary files and attachments no other session still references). This action cannot be undone.',
+    'dialog.runningDesc': 'This session is running. Deleting it will stop its task (including subagents and background jobs) immediately and remove it permanently; any work in progress will be interrupted and cannot be recovered.',
+    'dialog.deleteDesc': 'This will permanently delete the session and its local records (session log, projection cache, workspace accounting, subagents, scheduled tasks, temporary files and attachments no other session still references). This action cannot be undone.',
     'button.title': 'Delete session',
     'button.titleRunning': 'Delete session (running — deleting will stop the task)',
     'menu.delete': 'Delete session',
+    'toast.deleted': 'Session permanently deleted',
   }
 
   /** Module-level handle to the client LocaleRuntime; refreshed by a deferred inject. */
@@ -195,23 +203,32 @@ window.__ModuleLoader__.load({
    *
    * Deleting a session on the host cannot reach the shell's localStorage, so the
    * client half removes it here:
-   *   dsh.conversation.session-<id>          composer draft (core UI)
-   *   dsh.sidebar-right.v1.session-<id>      right sidebar state (better-sidebar)
+   *   dsh.conversation.session-<id>              composer draft (core UI)
+   *   dsh.conversation.<id>                      composer draft (raw UUID/id form)
+   *   dsh.sidebar-right.v1.session-<id>          right sidebar state
+   *   dsh.sidebar-right.v1.<id>                  right sidebar state (raw id form)
    *   dsh.user-questions.drafts.v1.session-<id>  pending question drafts
-   *   dsh-sidebar:v1:session-<id>            bottom workbench layout (colon namespace)
-   *   dsh.genui.interaction                  JSON map keyed by "f:session-<id>:dom:…"
+   *   dsh-sidebar:v1:session-<id>                bottom workbench layout
+   *   dsh.schedule.taskTabs.v1.<id>              schedule task tab bindings
+   *   dsh.genui.interaction                      JSON map keyed by "f:<id>:dom:…"
+   *   dsh.sessions.current                       persisted main selection
    *
-   * The sweep matches ANY key that ends in `session-<id>`, so a per-session key
-   * from another plugin is covered without listing its namespace. Matching is
-   * suffix-anchored on purpose: a raw substring match is destructive for short or
-   * custom ids (deleting session "1" once wiped every unrelated key containing "1").
+   * Both `clearClientSessionState` (targeted single-session delete) and
+   * `sweepStaleClientState` (startup orphan sweep) support ALL session id shapes
+   * (UUIDs, `session-N` counters, and custom ids). Known prefixes are matched
+   * strictly after their prefix delimiter so unrelated keys are never touched.
    */
   const { API_LIST } = __mods['api']
 
-  const LS_SESSION_KEY_RE = /^(?:.*[.:])?session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
   const GENUI_KEY = 'dsh.genui.interaction'
   const CURRENT_SESSION_KEY = 'dsh.sessions.current'
-  const SESSION_ID_IN_TEXT_RE = /session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+
+  /** Known per-session key prefixes; the captured remainder is the raw or `session-` id. */
+  const KNOWN_SESSION_KEY_RE = /^(?:dsh\.conversation|dsh\.sidebar-right\.v1|dsh\.user-questions\.drafts\.v1|dsh\.schedule\.taskTabs\.v1|dsh-sidebar:v1)[.:](.+)$/i
+  /** Generic `session-<uuid>` fallback for unknown third-party plugins. */
+  const GENERIC_UUID_KEY_RE = /^(?:.*[.:])?session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+  /** Extract a session id token from genui keys (`f:session-<id>:dom:…` or `f:<id>:dom:…`). */
+  const GENUI_SESSION_TOKEN_RE = /(?:^|:)(session-[^:]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?::|$)/i
 
   function localStorageOrNull() {
     try {
@@ -229,17 +246,43 @@ window.__ModuleLoader__.load({
     return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   }
 
+  function idForms(rawSessionId) {
+    const raw = String(rawSessionId || '').trim()
+    const bare = bareSessionId(raw)
+    const forms = new Set()
+    if (raw) forms.add(raw.toLowerCase())
+    if (bare) {
+      forms.add(bare.toLowerCase())
+      forms.add(`session-${bare}`.toLowerCase())
+    }
+    return forms
+  }
+
   /**
    * Match ONE session by name, for every id shape the host accepts (UUIDs,
-   * counter ids, custom ids). Keys always END with the name; values may embed the
-   * `session-<id>` token, which stops at the id boundary.
+   * counter ids, custom ids). Keys match either a known prefix + exact id (bare
+   * or `session-`) or any `.*[.:]session-<id>` suffix; values match bounded
+   * `session-<id>` or raw `<id>` tokens in genui/selection records.
    */
-  function sessionIdMatcher(bare) {
+  function sessionIdMatcher(rawSessionId) {
+    const bare = bareSessionId(rawSessionId)
+    const forms = idForms(rawSessionId)
     const suffix = 'session-' + String(bare).toLowerCase()
-    const token = new RegExp('session-' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
+    const token = new RegExp('(?:session-)?' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
+    const prefixedToken = new RegExp('session-' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
     return {
-      key: (key) => typeof key === 'string' && key.toLowerCase().endsWith(suffix),
-      value: (text) => typeof text === 'string' && token.test(text),
+      key: (key) => {
+        if (typeof key !== 'string') return false
+        const lower = key.toLowerCase()
+        if (lower.endsWith(suffix)) {
+          const prefixEnd = lower.length - suffix.length
+          if (prefixEnd === 0 || lower[prefixEnd - 1] === '.' || lower[prefixEnd - 1] === ':') return true
+        }
+        const known = KNOWN_SESSION_KEY_RE.exec(key)
+        return known ? forms.has(known[1].toLowerCase()) : false
+      },
+      genuiValue: (text) => typeof text === 'string' && (prefixedToken.test(text) || forms.has(text.toLowerCase()) || new RegExp('(?:^|:)(?:session-)?' + escapeRegExp(bare) + '(?::|$)', 'i').test(text)),
+      selectionValue: (text) => typeof text === 'string' && token.test(text),
     }
   }
 
@@ -256,12 +299,19 @@ window.__ModuleLoader__.load({
     return keys
   }
 
+  function extractKeySessionId(key) {
+    const known = KNOWN_SESSION_KEY_RE.exec(key)
+    if (known) return known[1]
+    const generic = GENERIC_UUID_KEY_RE.exec(key)
+    return generic ? generic[1] : null
+  }
+
   /** Drop every localStorage entry naming one session; returns the removed key count. */
   function clearClientSessionState(rawSessionId) {
     const store = localStorageOrNull()
     const bare = bareSessionId(rawSessionId)
     if (!store || !bare) return 0
-    const match = sessionIdMatcher(bare)
+    const match = sessionIdMatcher(rawSessionId)
     let removed = 0
     for (const key of listStorageKeys(store)) {
       if (match.key(key)) {
@@ -274,11 +324,11 @@ window.__ModuleLoader__.load({
         const parsed = JSON.parse(raw)
         let changed = false
         if (Array.isArray(parsed.order)) {
-          const order = parsed.order.filter((entry) => !match.value(entry))
+          const order = parsed.order.filter((entry) => !match.genuiValue(entry))
           if (order.length !== parsed.order.length) { parsed.order = order; changed = true }
         }
         for (const key of Object.keys(parsed)) {
-          if (key !== 'order' && match.value(key)) { delete parsed[key]; changed = true }
+          if (key !== 'order' && match.genuiValue(key)) { delete parsed[key]; changed = true }
         }
         if (changed) store.setItem(GENUI_KEY, JSON.stringify(parsed))
       }
@@ -287,7 +337,22 @@ window.__ModuleLoader__.load({
     }
     try {
       const current = store.getItem(CURRENT_SESSION_KEY)
-      if (current && match.value(current)) { store.removeItem(CURRENT_SESSION_KEY); removed += 1 }
+      if (current) {
+        let matchesCurrent = false
+        try {
+          const parsed = JSON.parse(current)
+          if (parsed && typeof parsed === 'object') {
+            matchesCurrent = idForms(rawSessionId).has(String(parsed.sessionId || '').toLowerCase())
+              || Boolean(parsed.subagentAddress && idForms(rawSessionId).has(String(parsed.subagentAddress.childSessionId || '').toLowerCase()))
+          }
+        } catch {
+          matchesCurrent = match.selectionValue(current)
+        }
+        if (matchesCurrent || match.selectionValue(current)) {
+          store.removeItem(CURRENT_SESSION_KEY)
+          removed += 1
+        }
+      }
     } catch {
       /* ignore */
     }
@@ -302,14 +367,17 @@ window.__ModuleLoader__.load({
   function sweepStaleClientState(sessions) {
     const store = localStorageOrNull()
     if (!store || !Array.isArray(sessions) || sessions.length === 0) return 0
-    const live = {}
+    const live = new Set()
     for (const item of sessions) {
-      if (item && typeof item.sessionId === 'string') live[bareSessionId(item.sessionId)] = true
+      if (!item || typeof item.sessionId !== 'string') continue
+      for (const form of idForms(item.sessionId)) live.add(form)
     }
+    const isLive = (candidate) => Boolean(candidate && live.has(String(candidate).toLowerCase()))
+
     let removed = 0
     for (const key of listStorageKeys(store)) {
-      const match = LS_SESSION_KEY_RE.exec(key)
-      if (match && !live[match[1]]) {
+      const extracted = extractKeySessionId(key)
+      if (extracted && !isLive(extracted)) {
         try { store.removeItem(key); removed += 1 } catch { /* keep going */ }
       }
     }
@@ -320,8 +388,8 @@ window.__ModuleLoader__.load({
         let changed = false
         const keep = (entry) => {
           if (typeof entry !== 'string') return true
-          const match = SESSION_ID_IN_TEXT_RE.exec(entry)
-          return !match || !!live[match[1]]
+          const match = GENUI_SESSION_TOKEN_RE.exec(entry)
+          return !match || isLive(match[1])
         }
         if (Array.isArray(parsed.order)) {
           const order = parsed.order.filter(keep)
@@ -339,8 +407,19 @@ window.__ModuleLoader__.load({
     try {
       const current = store.getItem(CURRENT_SESSION_KEY)
       if (current) {
-        const match = SESSION_ID_IN_TEXT_RE.exec(current)
-        if (match && !live[match[1]]) { store.removeItem(CURRENT_SESSION_KEY); removed += 1 }
+        let stale = false
+        try {
+          const parsed = JSON.parse(current)
+          if (parsed && typeof parsed === 'object') {
+            if (typeof parsed.sessionId === 'string' && parsed.sessionId && !isLive(parsed.sessionId)) stale = true
+            if (parsed.subagentAddress && typeof parsed.subagentAddress.childSessionId === 'string'
+              && !isLive(parsed.subagentAddress.childSessionId)) stale = true
+          }
+        } catch {
+          const match = /^(?:session-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(current.trim())
+          if (match && !isLive(match[1])) stale = true
+        }
+        if (stale) { store.removeItem(CURRENT_SESSION_KEY); removed += 1 }
       }
     } catch {
       /* ignore */
@@ -376,17 +455,20 @@ window.__ModuleLoader__.load({
   /**
    * Client services the entries depend on.
    *
-   *   sessions     — per-session list store (titles, running flags, refresh)
-   *   uiWorkspace  — current selection (`mainReference`) and navigation
-   *                  (`openSession` / `clearMain`)
+   *   sessions     — per-session list store (titles, running flags, retainedBy, refresh)
+   *   uiWorkspace  — navigation (`openSession` / `startSession`)
+   *   workspaces   — archive status (`archivedSessionIds`) for safe fallback selection
+   *   contextMenus — structured session / sessionHeader context menus + notify toast
    *
-   * Both may be absent at apply time (minimal compositions, deferred service
-   * graph), so each is grabbed eagerly and refreshed by a deferred inject; the
+   * Every service may be absent at apply time (minimal compositions, deferred
+   * service graph), so each is grabbed eagerly and refreshed by a deferred inject;
    * components read through these getters, never through a captured variable.
    */
 
   let sessions = null
   let uiWorkspace = null
+  let workspaces = null
+  let contextMenus = null
 
   function sessionsService() {
     return sessions
@@ -396,7 +478,15 @@ window.__ModuleLoader__.load({
     return uiWorkspace
   }
 
-  /** Adopt both services now when present, and again whenever they appear. */
+  function workspacesService() {
+    return workspaces
+  }
+
+  function contextMenusService() {
+    return contextMenus
+  }
+
+  /** Adopt optional services now when present, and again whenever they appear. */
   function adoptServices(ctx) {
     sessions = ctx.get('sessions') || null
     if (!sessions) {
@@ -410,6 +500,18 @@ window.__ModuleLoader__.load({
         uiWorkspace = scope.uiWorkspace
       })
     }
+    workspaces = ctx.get('workspaces') || null
+    if (!workspaces) {
+      ctx.inject(['workspaces'], (scope) => {
+        workspaces = scope.workspaces
+      })
+    }
+    contextMenus = ctx.get('contextMenus') || null
+    if (!contextMenus) {
+      ctx.inject(['contextMenus'], (scope) => {
+        contextMenus = scope.contextMenus
+      })
+    }
   }
 
   function normalizeTitle(title) {
@@ -421,56 +523,123 @@ window.__ModuleLoader__.load({
     return normalizeTitle(title).replace(/\s*\(\d+\)\s*$/, '')
   }
 
+  function summaryRunning(summary) {
+    return Boolean(summary && summary.running === true)
+  }
+
+  function summaryTitle(summary) {
+    if (!summary) return null
+    return summary.title || summary.displayTitle || null
+  }
+
   /**
-   * Resolve the target session from the client's authoritative list store. The
-   * header entry dispatches by id; a title-only dispatch matches exact →
-   * fork-suffix-stripped → contains. A store miss returns null and lets the
-   * caller fall back to the host list endpoint.
+   * Determine whether `sessionId` is currently displayed in the main view using
+   * public `retainedBy.mainView > 0` on `sessions.list`, falling back to
+   * `snapshot.current` only on older mock/test stores.
+   */
+  function isMainSession(sessionId, snapshot, workspace) {
+    if (!sessionId) return false
+    try {
+      const byId = snapshot && snapshot.byId ? snapshot.byId : null
+      const summary = byId ? byId[sessionId] : null
+      if (summary && summary.retainedBy && typeof summary.retainedBy.mainView === 'number') {
+        return summary.retainedBy.mainView > 0
+      }
+      if (byId) {
+        const anyMainView = Object.values(byId).some(
+          (item) => item && item.retainedBy && typeof item.retainedBy.mainView === 'number' && item.retainedBy.mainView > 0,
+        )
+        if (anyMainView) return false
+      }
+      if (snapshot && snapshot.current !== undefined) return snapshot.current === sessionId
+      if (workspace && workspace.mainReference && workspace.mainReference.sessionId !== undefined) {
+        return workspace.mainReference.sessionId === sessionId
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  }
+
+  /**
+   * Pick the next navigable ordinary session after deleting `deletedId` (skipping
+   * `deletedId`, archived sessions, and subagent child sessions).
+   */
+  function pickNextSessionId(deletedId, snapshot, archivedIds) {
+    if (!snapshot || !Array.isArray(snapshot.ids)) return null
+    const byId = snapshot.byId || {}
+    const archived = new Set(Array.isArray(archivedIds) ? archivedIds : [])
+    const variants = new Set([deletedId, String(deletedId).replace(/^session-/, ''), `session-${String(deletedId).replace(/^session-/, '')}`])
+    for (const id of snapshot.ids) {
+      if (!id || variants.has(id) || archived.has(id)) continue
+      const summary = byId[id]
+      if (summary && summary.origin === 'subagent') continue
+      return id
+    }
+    return null
+  }
+
+  /**
+   * Resolve the target session from the client's authoritative list store.
+   * When `detail.sessionId` is supplied, enriches `title` and live `running`
+   * state from `sessions.list` so sidebar/context-menu triggers never lose the
+   * running-session warning.
    */
   function resolveTargetFromStore(detail) {
     const sessionId = detail.sessionId || null
     const title = detail.title || null
-    const running = detail.running === true
-    if (sessionId) return { sessionId, title, running, notFound: false }
-    const want = normalizeTitle(title)
-    if (!want) return null
-    const wantBase = stripForkSuffix(want)
     const service = sessions
-    if (!service || !service.list) return null
+    let snapshot = null
     try {
-      const snapshot = service.list.getSnapshot()
-      const byId = snapshot && snapshot.byId ? snapshot.byId : {}
-      const ids = Object.keys(byId)
-      for (const id of ids) {
-        const session = byId[id]
-        if (session && normalizeTitle(session.title) === want) {
-          return { sessionId: id, title: session.title, running: session.running === true, notFound: false }
-        }
+      if (service && service.list && typeof service.list.getSnapshot === 'function') {
+        snapshot = service.list.getSnapshot()
       }
-      if (wantBase) {
-        for (const id of ids) {
-          const session = byId[id]
-          if (session && stripForkSuffix(session.title) === wantBase) {
-            return { sessionId: id, title: session.title, running: session.running === true, notFound: false }
-          }
-        }
-      }
-      let best = null
-      for (const id of ids) {
-        const session = byId[id]
-        if (!session || !session.title) continue
-        const candidate = normalizeTitle(session.title)
-        if (candidate && (candidate.indexOf(want) >= 0 || want.indexOf(candidate) >= 0)) {
-          best = { sessionId: id, title: session.title, running: session.running === true, notFound: false }
-        }
-      }
-      if (best) return best
     } catch {
-      /* store unavailable: let the caller fall back */
+      snapshot = null
     }
-    return null
+    const byId = snapshot && snapshot.byId ? snapshot.byId : {}
+
+    if (sessionId) {
+      const summary = byId[sessionId]
+      return {
+        sessionId,
+        title: title || summaryTitle(summary),
+        running: detail.running === true || summaryRunning(summary),
+        notFound: false,
+      }
+    }
+
+    const want = normalizeTitle(title)
+    if (!want || !snapshot) return null
+    const wantBase = stripForkSuffix(want)
+    const ids = Object.keys(byId)
+    for (const id of ids) {
+      const session = byId[id]
+      if (session && normalizeTitle(summaryTitle(session)) === want) {
+        return { sessionId: id, title: summaryTitle(session), running: summaryRunning(session), notFound: false }
+      }
+    }
+    if (wantBase) {
+      for (const id of ids) {
+        const session = byId[id]
+        if (session && stripForkSuffix(summaryTitle(session)) === wantBase) {
+          return { sessionId: id, title: summaryTitle(session), running: summaryRunning(session), notFound: false }
+        }
+      }
+    }
+    let best = null
+    for (const id of ids) {
+      const session = byId[id]
+      const candText = summaryTitle(session)
+      if (!candText) continue
+      const candidate = normalizeTitle(candText)
+      if (candidate && (candidate.indexOf(want) >= 0 || want.indexOf(candidate) >= 0)) {
+        best = { sessionId: id, title: candText, running: summaryRunning(session), notFound: false }
+      }
+    }
+    return best
   }
-    Object.assign(exports, { sessionsService: sessionsService, uiWorkspaceService: uiWorkspaceService, adoptServices: adoptServices, normalizeTitle: normalizeTitle, stripForkSuffix: stripForkSuffix, resolveTargetFromStore: resolveTargetFromStore })
+    Object.assign(exports, { sessionsService: sessionsService, uiWorkspaceService: uiWorkspaceService, workspacesService: workspacesService, contextMenusService: contextMenusService, adoptServices: adoptServices, normalizeTitle: normalizeTitle, stripForkSuffix: stripForkSuffix, isMainSession: isMainSession, pickNextSessionId: pickNextSessionId, resolveTargetFromStore: resolveTargetFromStore })
     })
 
     // ---- src/client/dialog.js ------------------------------------------------------
@@ -478,17 +647,16 @@ window.__ModuleLoader__.load({
   /**
    * The one delete confirmation dialog, rendered as a `shell.overlay` occupant.
    *
-   * It is state-driven, not prop-driven: both entry points dispatch
-   * `chameleon:delete-session` with `{sessionId, title, running}`, and this
-   * component owns the target, the mandatory acknowledgement checkbox, the busy
-   * state and the error line. Deleting is never implicit — the confirm button
-   * stays disabled until the checkbox is ticked.
+   * It is state-driven, not prop-driven: the header button and context-menu
+   * contributions dispatch `chameleon:delete-session` with `{sessionId, title, running}`,
+   * and this component owns target resolution, mandatory acknowledgement, busy
+   * state, and post-delete navigation via public `sessions.list` (`retainedBy.mainView`)
+   * and `uiWorkspace.openSession` / `uiWorkspace.startSession`.
    */
   const React = require('react')
-  const { Modal } = require('@deepseek-ai/dsh-client-ui-primitives')
   const { API_DELETE, API_LIST, EVENT } = __mods['api']
   const { translate, useLocaleRevision } = __mods['locale']
-  const { resolveTargetFromStore, normalizeTitle, stripForkSuffix, sessionsService, uiWorkspaceService } = __mods['services']
+  const { contextMenusService, isMainSession, normalizeTitle, pickNextSessionId, resolveTargetFromStore, sessionsService, stripForkSuffix, uiWorkspaceService, workspacesService } = __mods['services']
   const { clearClientSessionState } = __mods['storage']
 
   const { createElement: h, useState, useEffect, useCallback } = React
@@ -637,24 +805,35 @@ window.__ModuleLoader__.load({
           if (!response.ok || !data.ok) {
             throw new Error(data.error || `delete failed (HTTP ${response.status})`)
           }
-          // Deleted: refresh the sidebar in place (no page reload), and if the
-          // current session was the target, open the first remaining one.
           const service = sessionsService()
           const workspace = uiWorkspaceService()
-          let deletedCurrent = false
+          const wsListService = workspacesService()
+          const menuService = contextMenusService()
+          let beforeSnapshot = null
           try {
-            if (workspace && workspace.mainReference && workspace.mainReference.sessionId !== undefined) {
-              deletedCurrent = workspace.mainReference.sessionId === target.sessionId
-            } else if (service && service.list && typeof service.list.getSnapshot === 'function') {
-              const snapshot = service.list.getSnapshot()
-              deletedCurrent = Boolean(snapshot) && snapshot.current === target.sessionId
+            beforeSnapshot = service && service.list && typeof service.list.getSnapshot === 'function'
+              ? service.list.getSnapshot()
+              : null
+          } catch {
+            beforeSnapshot = null
+          }
+          const deletedCurrent = isMainSession(target.sessionId, beforeSnapshot, workspace)
+
+          setTarget(null)
+          try { clearClientSessionState(target.sessionId) } catch { /* best-effort */ }
+          if (Array.isArray(data.cascade && data.cascade.deletedChildIds)) {
+            for (const childId of data.cascade.deletedChildIds) {
+              try { clearClientSessionState(childId) } catch { /* best-effort */ }
+            }
+          }
+          try {
+            if (menuService && typeof menuService.notify === 'function') {
+              menuService.notify(t('toast.deleted'), true)
             }
           } catch {
-            /* selection unknown: keep the current view */
+            /* notice is best-effort */
           }
-          setTarget(null)
-          // Drafts and per-session layout would otherwise outlive the deletion.
-          try { clearClientSessionState(target.sessionId) } catch { /* best-effort */ }
+
           let done = null
           try {
             if (service) {
@@ -670,12 +849,19 @@ window.__ModuleLoader__.load({
               const snapshot = service && service.list && typeof service.list.getSnapshot === 'function'
                 ? service.list.getSnapshot()
                 : null
-              const next = snapshot && Array.isArray(snapshot.ids)
-                ? snapshot.ids.find((id) => id !== target.sessionId)
-                : null
-              if (workspace && typeof workspace.openSession === 'function') {
-                if (next) workspace.openSession(next)
-                else if (typeof workspace.clearMain === 'function') workspace.clearMain()
+              let archivedIds = []
+              try {
+                archivedIds = wsListService && wsListService.list && typeof wsListService.list.getSnapshot === 'function'
+                  ? wsListService.list.getSnapshot().archivedSessionIds
+                  : []
+              } catch {
+                archivedIds = []
+              }
+              const next = pickNextSessionId(target.sessionId, snapshot, archivedIds)
+              if (workspace) {
+                if (next && typeof workspace.openSession === 'function') workspace.openSession(next)
+                else if (!next && typeof workspace.startSession === 'function') workspace.startSession()
+                else if (!next && typeof workspace.clearMain === 'function') workspace.clearMain()
               } else if (next && service && typeof service.open === 'function') {
                 service.open(next)
               }
@@ -689,7 +875,7 @@ window.__ModuleLoader__.load({
           setBusy(false)
           setError(reason && reason.message ? reason.message : String(reason))
         })
-    }, [busy, acknowledged, target])
+    }, [busy, acknowledged, target, t])
 
     if (!target) return null
 
@@ -757,21 +943,21 @@ window.__ModuleLoader__.load({
    *                            (`conversation.session.header.actions`, order 30);
    *                            reads the row's running state from the sessions store
    *                            so the tooltip can warn before the click.
-   *   SidebarDeleteMenuItem  — the sidebar session-row "…" menu row
-   *                            (`sidebar.workspaces.session.menu.item`, order 500,
-   *                            below the shipped pin 100 / rename 200 / fork 300 /
-   *                            archive 400); the slot hands it the row's sessionId
-   *                            and the `useMenuOpenState` hook that dismisses it.
-   *
-   * Neither one deletes: both dispatch `chameleon:delete-session`, so opening the
-   * dialog from the sidebar never switches the conversation, and the confirm step
-   * lives in exactly one place.
+   *   registerSessionMenus   — registers structured actions via `ctx.contextMenus`
+   *                            for both `session` (sidebar row "…" & right-click,
+   *                            header breadcrumb right-click, order 700 after Archive)
+   *                            and `sessionHeader` (header "…" menu, order 700),
+   *                            plus `contextMenu.icon` (`chameleon.session-delete`).
+   *   SidebarDeleteMenuItem  — legacy `sidebar.workspaces.session.menu.item` fallback
+   *                            when `ctx.contextMenus` is unavailable (older or
+   *                            minimal compositions).
    */
   const React = require('react')
   const { MenuItemButton } = require('@deepseek-ai/dsh-client-ui-primitives')
   const { EVENT } = __mods['api']
-  const { TrashIcon } = __mods['icons']
+  const { ContextMenuTrashIcon, TrashIcon } = __mods['icons']
   const { translate, useLocaleRevision } = __mods['locale']
+  const { sessionsService } = __mods['services']
 
   const { createElement: h, useCallback } = React
 
@@ -790,6 +976,28 @@ window.__ModuleLoader__.load({
     flex: 'none',
   }
 
+  function dispatchDeleteEvent(sessionId, title, running) {
+    window.dispatchEvent(new CustomEvent(EVENT, {
+      detail: {
+        sessionId,
+        title: title || null,
+        running: Boolean(running),
+      },
+    }))
+  }
+
+  function lookupRunningState(sessionId) {
+    try {
+      const service = sessionsService()
+      const byId = service && service.list && typeof service.list.getSnapshot === 'function'
+        ? service.list.getSnapshot().byId
+        : null
+      return Boolean(byId && byId[sessionId] && byId[sessionId].running === true)
+    } catch {
+      return false
+    }
+  }
+
   function DeleteSessionButton(props) {
     const { sessionId, useSessions } = props
     const t = (props && props.t) || translate
@@ -799,13 +1007,7 @@ window.__ModuleLoader__.load({
     const running = summary ? summary.running === true : false
 
     const openDialog = useCallback(() => {
-      window.dispatchEvent(new CustomEvent(EVENT, {
-        detail: {
-          sessionId,
-          title: summary && summary.title ? summary.title : null,
-          running,
-        },
-      }))
+      dispatchDeleteEvent(sessionId, summary && (summary.title || summary.displayTitle), running)
     }, [sessionId, summary, running])
 
     return h('button', {
@@ -822,17 +1024,13 @@ window.__ModuleLoader__.load({
     useLocaleRevision()
     const sessionId = props && props.sessionId ? props.sessionId : null
     const title = props && props.displayTitle ? props.displayTitle : null
-    // Supplied by the slot's hook context; absent when a composition declares the
-    // slot without the menu-open hook.
     const useMenuOpenState = props && typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState : null
     const menuState = useMenuOpenState ? useMenuOpenState() : null
     const setMenuOpen = menuState && typeof menuState[1] === 'function' ? menuState[1] : null
 
     const onSelect = useCallback(() => {
       if (setMenuOpen) setMenuOpen(false)
-      window.dispatchEvent(new CustomEvent(EVENT, {
-        detail: { sessionId, title, running: false },
-      }))
+      dispatchDeleteEvent(sessionId, title, lookupRunningState(sessionId))
     }, [sessionId, title, setMenuOpen])
 
     return h(MenuItemButton, {
@@ -842,7 +1040,60 @@ window.__ModuleLoader__.load({
       onSelect,
     }, t('menu.delete'))
   }
-    Object.assign(exports, { DeleteSessionButton: DeleteSessionButton, SidebarDeleteMenuItem: SidebarDeleteMenuItem })
+
+  const CONTEXT_MENU_ICON_KEY = 'chameleon.session-delete'
+
+  /** Register structured `session` and `sessionHeader` context-menu actions. */
+  function registerSessionContextMenus(scope, slots, t) {
+    const menus = scope.contextMenus
+    if (!menus || typeof menus.register !== 'function') return
+
+    if (slots && typeof slots.inject === 'function') {
+      slots.inject('contextMenu.icon', () => slots.register({
+        name: 'contextMenu.icon',
+        key: CONTEXT_MENU_ICON_KEY,
+      }, ContextMenuTrashIcon))
+    }
+
+    const locale = scope.get && scope.get('locale')
+    const observe = () => (locale ? [locale] : [])
+
+    scope.effect(() => menus.register({
+      id: 'chameleon.session.delete',
+      target: 'session',
+      order: 700,
+      observe,
+      resolve: (target) => [{
+        id: 'delete',
+        label: t('menu.delete'),
+        icon: { key: CONTEXT_MENU_ICON_KEY },
+        danger: true,
+        separatorBefore: true,
+        afterContent: true,
+        run: () => {
+          dispatchDeleteEvent(target.sessionId, target.displayTitle, lookupRunningState(target.sessionId))
+        },
+      }],
+    }), 'session-delete: session context menu')
+
+    scope.effect(() => menus.register({
+      id: 'chameleon.sessionHeader.delete',
+      target: 'sessionHeader',
+      order: 700,
+      observe,
+      resolve: (target) => [{
+        id: 'delete',
+        label: t('menu.delete'),
+        icon: { key: CONTEXT_MENU_ICON_KEY },
+        danger: true,
+        separatorBefore: true,
+        run: () => {
+          dispatchDeleteEvent(target.sessionId, null, lookupRunningState(target.sessionId))
+        },
+      }],
+    }), 'session-delete: sessionHeader context menu')
+  }
+    Object.assign(exports, { DeleteSessionButton: DeleteSessionButton, SidebarDeleteMenuItem: SidebarDeleteMenuItem, registerSessionContextMenus: registerSessionContextMenus })
     })
 
     // ---- src/client/entry.js -------------------------------------------------------
@@ -850,23 +1101,16 @@ window.__ModuleLoader__.load({
   /**
    * Plugin entry (client half).
    *
-   * `apply` wires three slots, adopts the locale / sessions / uiWorkspace services
-   * (now or whenever they appear) and schedules one delayed stale-state sweep.
-   *
-   * Slot ids and orders are the shell's contract:
-   *   conversation.session.header.actions   order 30   header trash button
-   *   shell.overlay                         order 100  the single delete dialog
-   *   sidebar.workspaces.session.menu.item  order 500  session-row "…" menu row
-   *
-   * `inject: ['slots']` only — the other services are optional here (a minimal
-   * composition without a sidebar still gets the header button and the dialog),
-   * so they are adopted through `ctx.get` / `ctx.inject` instead of gating apply.
-   * Slot entries declare `locale: NS` so the renderer injects the `t` seat.
+   * `apply` wires the header button, the single overlay dialog, and the session
+   * context-menu actions (`ctx.contextMenus` for `session` + `sessionHeader`,
+   * falling back to `sidebar.workspaces.session.menu.item` when `contextMenus`
+   * is absent), adopts optional services (`locale`, `sessions`, `uiWorkspace`,
+   * `workspaces`, `contextMenus`) and schedules one delayed stale-state sweep.
    */
-  const { DeleteSessionButton, SidebarDeleteMenuItem } = __mods['buttons']
+  const { DeleteSessionButton, SidebarDeleteMenuItem, registerSessionContextMenus } = __mods['buttons']
   const { DeleteSessionDialog } = __mods['dialog']
-  const { adoptLocale, localeService } = __mods['locale']
-  const { adoptServices, resolveTargetFromStore } = __mods['services']
+  const { adoptLocale, localeService, translate } = __mods['locale']
+  const { adoptServices, isMainSession, pickNextSessionId, resolveTargetFromStore } = __mods['services']
   const { scheduleStaleClientStateSweep, clearClientSessionState, sweepStaleClientState } = __mods['storage']
 
   const SLOT = 'conversation.session.header.actions'
@@ -881,8 +1125,6 @@ window.__ModuleLoader__.load({
   function apply(ctx) {
     adoptServices(ctx)
 
-    // The locale service drives the zh/en copy. Absent a deferred inject (minimal
-    // compositions), `translate()` falls back to the built-in dictionaries.
     adoptLocale(ctx.get('locale'), ctx)
     if (!localeService()) {
       ctx.inject(['locale'], (scope) => {
@@ -891,6 +1133,14 @@ window.__ModuleLoader__.load({
     }
 
     const seats = () => (localeService() ? { locale: NS } : {})
+    const t = (key) => {
+      const loc = localeService()
+      if (loc && typeof loc.translate === 'function') {
+        const value = loc.translate(NS, key)
+        if (typeof value === 'string' && value !== key) return value
+      }
+      return translate(key)
+    }
 
     ctx.slots.inject(SLOT, () => ctx.slots.register({
       name: SLOT,
@@ -906,26 +1156,41 @@ window.__ModuleLoader__.load({
       ...seats(),
     }, DeleteSessionDialog))
 
-    // ui-workspace declares this slot from 0.2.x on; on a runtime without the
-    // declaration the inject simply never fires and the other entry points keep
-    // working.
-    ctx.slots.inject(SIDEBAR_MENU_SLOT, () => ctx.slots.register({
-      name: SIDEBAR_MENU_SLOT,
-      id: SIDEBAR_MENU_ID,
-      order: SIDEBAR_MENU_ORDER,
-      ...seats(),
-    }, SidebarDeleteMenuItem))
+    const contextMenus = ctx.get('contextMenus')
+    if (contextMenus && typeof contextMenus.register === 'function') {
+      registerSessionContextMenus(ctx, ctx.slots, t)
+    } else {
+      // Wait for `contextMenus` in case it activates after us, and mount the
+      // legacy sidebar row slot only when `contextMenus` never becomes active.
+      let modernMounted = false
+      ctx.inject(['contextMenus'], (scope) => {
+        modernMounted = true
+        registerSessionContextMenus(scope, ctx.slots, t)
+      })
+      ctx.slots.inject(SIDEBAR_MENU_SLOT, () => {
+        if (modernMounted || ctx.get('contextMenus')) return () => {}
+        return ctx.slots.register({
+          name: SIDEBAR_MENU_SLOT,
+          id: SIDEBAR_MENU_ID,
+          order: SIDEBAR_MENU_ORDER,
+          ...seats(),
+        }, SidebarDeleteMenuItem)
+      })
+    }
 
-    // Delayed once-per-load sweep: drop localStorage entries of sessions that no
-    // longer exist on the host (deleted by an older version, by hand, or in
-    // another window).
     scheduleStaleClientStateSweep()
   }
 
   const inject = ['slots']
 
   /** Test-only hook (ignored by the loader): exercises the helpers headlessly. */
-  const __test = { clearClientSessionState, sweepStaleClientState, resolveTargetFromStore }
+  const __test = {
+    clearClientSessionState,
+    sweepStaleClientState,
+    resolveTargetFromStore,
+    isMainSession,
+    pickNextSessionId,
+  }
     Object.assign(exports, { apply: apply, inject: inject, __test: __test })
     })
 
