@@ -10,7 +10,15 @@
 import { DeleteSessionButton, SidebarDeleteMenuItem, registerSessionContextMenus } from './buttons.js'
 import { DeleteSessionDialog } from './dialog.js'
 import { adoptLocale, localeService, translate } from './locale.js'
-import { adoptServices, isMainSession, pickNextSessionId, resolveTargetFromStore } from './services.js'
+import {
+  adoptServices,
+  isMainSession,
+  pickCandidates,
+  pickNextSessionId,
+  resolveTargetFromStore,
+  titleCandidates,
+  validSessionId,
+} from './services.js'
 import { scheduleStaleClientStateSweep, clearClientSessionState, sweepStaleClientState } from './storage.js'
 
 const SLOT = 'conversation.session.header.actions'
@@ -90,4 +98,7 @@ export const __test = {
   resolveTargetFromStore,
   isMainSession,
   pickNextSessionId,
+  pickCandidates,
+  titleCandidates,
+  validSessionId,
 }

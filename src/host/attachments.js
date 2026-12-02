@@ -20,7 +20,7 @@ import {
   readDirSafe,
   sessionIdVariants,
 } from './util.js'
-import { readLogTextFromDir, referencedAttachmentHashes, sessionLogDirs } from './logs.js'
+import { readLogTextFromDir, referencedAttachmentHashes, sessionLogScan } from './logs.js'
 
 const BLOB_DIRS = ['objects', 'file-objects', 'files']
 const HEX64 = /^[0-9a-f]{64}$/
@@ -102,12 +102,20 @@ export function removeEmptyAttachmentDirs() {
 
 /**
  * Targeted GC: delete the blobs used by the deleted session only.
- * Returns `{ candidates, removed, keptReferenced, keptFresh, skipped }`; `skipped`
- * means the reference scan was incomplete, so nothing was deleted.
+ *
+ * @param hashes `Set` of hashes the session referenced, or `null`/`undefined`
+ *   when that could not be determined — then nothing is deleted.
+ * @returns `{ candidates, removed, keptReferenced, keptFresh, skipped }`; `skipped`
+ *   means a scan was incomplete, so nothing was deleted.
  */
 export function gcSessionAttachments(sessionId, hashes) {
   const result = { candidates: hashes ? hashes.size : 0, removed: 0, keptReferenced: 0, keptFresh: 0, skipped: false }
-  if (!hashes || hashes.size === 0) return result
+  if (!(hashes instanceof Set)) {
+    // The session's own references are unknown: deleting any blob would be a guess.
+    result.skipped = true
+    return result
+  }
+  if (hashes.size === 0) return result
   let referenced
   try {
     const excludeNames = []
@@ -141,22 +149,43 @@ export function gcSessionAttachments(sessionId, hashes) {
 
 /**
  * Global attachment GC for the maintenance tool: delete blobs no persisted
- * session log references any more. Skipped entirely when the reference scan
- * cannot complete.
+ * session log references any more. Skipped entirely when the session-log scan or
+ * any log read cannot complete.
+ *
+ * @param [options.dryRun] report candidates without deleting anything.
  */
-export function gcOrphanAttachments() {
-  const report = { scannedLogs: 0, referenced: 0, blobs: 0, removed: 0, keptFresh: 0, emptyDirs: 0, skipped: false }
+export function gcOrphanAttachments({ dryRun = false } = {}) {
+  const report = {
+    dryRun,
+    scannedLogs: 0,
+    referenced: 0,
+    blobs: 0,
+    candidates: 0,
+    removed: 0,
+    keptFresh: 0,
+    emptyDirs: 0,
+    skipped: false,
+    reason: null,
+  }
   const referenced = new Set()
+  const scan = sessionLogScan()
+  if (!scan.complete) {
+    report.skipped = true
+    report.reason = 'session log scan incomplete'
+    return report
+  }
   const deadline = Date.now() + REFERENCE_SCAN_BUDGET_MS
-  for (const entry of sessionLogDirs()) {
+  for (const entry of scan.dirs) {
     if (Date.now() > deadline) {
       report.skipped = true
+      report.reason = 'reference scan budget exhausted'
       return report
     }
     const log = readLogTextFromDir(entry.dir)
     if (!log) continue
     if (!log.complete) {
       report.skipped = true
+      report.reason = `log not fully readable: ${entry.name}`
       return report
     }
     report.scannedLogs += 1
@@ -183,6 +212,8 @@ export function gcOrphanAttachments() {
           report.keptFresh += 1
           continue
         }
+        report.candidates += 1
+        if (dryRun) continue
         try {
           const stat = fs.lstatSync(target)
           makeDeletable(target)
@@ -195,6 +226,6 @@ export function gcOrphanAttachments() {
       }
     }
   }
-  report.emptyDirs = removeEmptyAttachmentDirs()
+  if (!dryRun) report.emptyDirs = removeEmptyAttachmentDirs()
   return report
 }

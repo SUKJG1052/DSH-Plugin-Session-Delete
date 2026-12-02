@@ -3,69 +3,101 @@
  * it.
  *
  * Both services are optional and both are read defensively — a profile without
- * `dsh-subagent` / `dsh-schedule` reports 0 instead of failing the delete. Child
- * sessions are deleted through the same core path as the parent (passed in as
- * `deleteChild`), so their logs, projection rows, workspace accounting and
- * residue go away exactly like the parent's; the caller's visited set stops the
- * recursion from ever looping.
+ * `dsh-subagent` / `dsh-schedule` reports the service as unavailable instead of
+ * failing the delete. Child sessions are deleted through the same core path as
+ * the parent (passed in as `deleteChild`), so their logs, projection rows,
+ * workspace accounting and residue go away exactly like the parent's; the
+ * caller's visited set stops the recursion from ever looping.
+ *
+ * Neither function swallows a failure: the result is a structured report
+ * (`found` / `deleted` / `failed` / `skipped`), because "attempted" is not
+ * "deleted" and the parent must be able to say that it only partly succeeded.
  */
-import { sessionIdVariants } from './util.js'
+import { errorCode, sessionIdVariants } from './util.js'
+
+/** Fresh cascade report shape, so every caller renders the same fields. */
+export function emptyCascadeReport() {
+  return { available: false, found: 0, deleted: 0, failed: [], skipped: [] }
+}
 
 /** Delete every scheduled task that names this session (it would fire into nothing). */
 export async function cleanupSchedules(ctx, sessionId) {
+  const report = emptyCascadeReport()
   const schedule = ctx.get('schedule')
-  if (!schedule || typeof schedule.catalog !== 'function' || typeof schedule.edit !== 'function') return 0
-  const variants = sessionIdVariants(sessionId)
-  let tasks = []
+  if (!schedule || typeof schedule.catalog !== 'function' || typeof schedule.edit !== 'function') return report
+  report.available = true
+
+  let tasks
   try {
     tasks = await schedule.catalog()
-  } catch {
-    return 0
+  } catch (error) {
+    report.failed.push({ id: null, stage: 'catalog', error: errorCode(error) })
+    return report
   }
-  let removed = 0
+
+  const variants = sessionIdVariants(sessionId)
+  const seen = new Set()
   for (const task of tasks || []) {
-    if (!task || typeof task.id !== 'string') continue
+    if (!task || typeof task.id !== 'string' || task.id === '') continue
+    if (seen.has(task.id)) {
+      report.skipped.push({ id: task.id, reason: 'duplicate' })
+      continue
+    }
+    seen.add(task.id)
     const named = [
       task.target && typeof task.target.sessionId === 'string' ? task.target.sessionId : null,
       ...(Array.isArray(task.involvedSessionIds) ? task.involvedSessionIds : []),
     ].filter((value) => typeof value === 'string')
     if (!named.some((value) => variants.includes(value))) continue
+    report.found += 1
     try {
       await schedule.edit({ id: task.id, action: 'delete' })
-      removed += 1
-    } catch {
-      /* count only what actually went away */
+      report.deleted += 1
+    } catch (error) {
+      report.failed.push({ id: task.id, stage: 'delete', error: errorCode(error) })
     }
   }
-  return removed
+  return report
 }
 
 /**
  * Delete this session's subagent subtree.
  *
- * @returns `{ subagents, childSessions }` — how many descendants were found and
- *   how many child sessions were actually removed.
+ * @returns `{ available, found, deleted, failed, skipped }` — descendants found,
+ *   child sessions actually removed, and one entry per item that could not be
+ *   removed or was deliberately skipped (duplicate, not-a-session).
  */
 export async function cleanupSubagents(ctx, sessionId, deleteChild) {
-  const report = { subagents: 0, childSessions: 0 }
+  const report = emptyCascadeReport()
   const subagents = ctx.get('subagents')
   if (!subagents || typeof subagents.listDescendants !== 'function') return report
+  report.available = true
 
-  let descendants = []
+  let descendants
   try {
     descendants = await subagents.listDescendants(sessionId)
-  } catch {
+  } catch (error) {
+    report.failed.push({ id: null, stage: 'list-descendants', error: errorCode(error) })
     return report
   }
 
   const children = []
+  const seen = new Set()
   for (const entry of descendants || []) {
     if (!entry || typeof entry.id !== 'string' || entry.id === '') continue
     // Diagnostics are not sessions; they carry no log of their own.
-    if (entry.kind === 'diagnostic') continue
+    if (entry.kind === 'diagnostic') {
+      report.skipped.push({ id: entry.id, reason: 'diagnostic' })
+      continue
+    }
+    if (seen.has(entry.id)) {
+      report.skipped.push({ id: entry.id, reason: 'duplicate' })
+      continue
+    }
+    seen.add(entry.id)
     children.push(entry.id)
   }
-  report.subagents = children.length
+  report.found = children.length
 
   for (const id of children) {
     if (typeof subagents.interrupt === 'function') {
@@ -73,14 +105,19 @@ export async function cleanupSubagents(ctx, sessionId, deleteChild) {
     }
   }
 
-  if (typeof deleteChild === 'function') {
-    for (const id of children) {
-      try {
-        await deleteChild(id)
-        report.childSessions += 1
-      } catch {
-        /* the count reports what really happened */
+  if (typeof deleteChild !== 'function') return report
+  for (const id of children) {
+    try {
+      const result = await deleteChild(id)
+      if (result && result.ok === false) {
+        report.failed.push({ id, stage: 'delete', error: (result.error && errorCode(result.error)) || 'not-deleted' })
+      } else if (result && result.duplicate) {
+        report.skipped.push({ id, reason: 'duplicate' })
+      } else {
+        report.deleted += 1
       }
+    } catch (error) {
+      report.failed.push({ id, stage: 'delete', error: errorCode(error) })
     }
   }
   return report

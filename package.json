@@ -1,7 +1,7 @@
 {
   "name": "@sukjg1052/dsh-plugin-session-delete",
-  "version": "2.0.1",
-  "description": "Delete sessions of a DeepSeek Harness profile from the UI: header danger button + session-row menu item with a risk-consent dialog; host endpoint + tool delete the log, projection cache, workspace accounting, subagent tree and scheduled tasks. Built for DSH 0.2.2-rc.5 (web and the desktop client alike).",
+  "version": "2.2.0",
+  "description": "Delete sessions of a DeepSeek Harness profile from the UI: header danger button + session-row menu item with a risk-consent dialog; host endpoint + tool delete the log, projection cache, workspace accounting, subagent tree and scheduled tasks. Fails safe: an incomplete scan or an agent that does not settle aborts before anything is deleted, and a partial cascade is reported as partial. Built for DSH 0.2.2-rc.5 (web and the desktop client alike).",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -13,7 +13,8 @@
     "check:client": "node scripts/build-client.mjs --check",
     "test:client": "node scripts/build-client.mjs --check && node scripts/smoke-client.mjs",
     "test:host": "node scripts/smoke-host.mjs",
-    "test": "node scripts/build-client.mjs --check && node scripts/smoke-client.mjs && node scripts/smoke-host.mjs"
+    "test:entry": "node scripts/smoke-entry.mjs",
+    "test": "node scripts/build-client.mjs --check && node scripts/smoke-client.mjs && node scripts/smoke-host.mjs && node scripts/smoke-entry.mjs"
   },
   "repository": {
     "type": "git",

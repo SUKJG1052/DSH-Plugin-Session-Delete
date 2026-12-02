@@ -1,5 +1,5 @@
 /**
- * Client services the entries depend on.
+ * Client services the entries depend on, plus target resolution.
  *
  *   sessions     — per-session list store (titles, running flags, retainedBy, refresh)
  *   uiWorkspace  — navigation (`openSession` / `startSession`)
@@ -9,6 +9,10 @@
  * Every service may be absent at apply time (minimal compositions, deferred
  * service graph), so each is grabbed eagerly and refreshed by a deferred inject;
  * components read through these getters, never through a captured variable.
+ *
+ * Target resolution never guesses. A title is a display label, not an identity:
+ * it is only accepted when exactly ONE session matches, and several matches
+ * become an explicit choice instead of an automatic pick.
  */
 
 let sessions = null
@@ -69,6 +73,22 @@ export function stripForkSuffix(title) {
   return normalizeTitle(title).replace(/\s*\(\d+\)\s*$/, '')
 }
 
+const UNSAFE_ID_CHARS = /[\\/:*?"<>|\u0000-\u001f]/
+
+/**
+ * The id the host would accept as ONE path segment (same rules as the host).
+ * Anything else is never sent: a malformed target can only fail server-side.
+ */
+export function validSessionId(value) {
+  if (typeof value !== 'string') return null
+  const id = value.trim()
+  if (id === '' || id.length > 200) return null
+  if (id === '.' || id === '..') return null
+  if (UNSAFE_ID_CHARS.test(id)) return null
+  if (id.endsWith('.') || id.endsWith(' ')) return null
+  return id
+}
+
 function summaryRunning(summary) {
   return Boolean(summary && summary.running === true)
 }
@@ -76,6 +96,52 @@ function summaryRunning(summary) {
 function summaryTitle(summary) {
   if (!summary) return null
   return summary.title || summary.displayTitle || null
+}
+
+function candidateOf(id, summary) {
+  return { sessionId: id, title: summaryTitle(summary), running: summaryRunning(summary) }
+}
+
+/**
+ * Collect title matches in three buckets — exact, fork-stripped exact, and
+ * substring — so the caller can take the tightest bucket that has any match.
+ * Every id appears at most once.
+ */
+export function titleCandidates(byId, want) {
+  const buckets = { exact: [], base: [], partial: [] }
+  const title = normalizeTitle(want)
+  if (!title) return buckets
+  const wantBase = stripForkSuffix(title)
+  const seen = new Set()
+  for (const id of Object.keys(byId || {})) {
+    if (typeof id !== 'string' || id === '') continue
+    if (seen.has(id)) continue
+    const summary = byId[id]
+    const normalized = normalizeTitle(summaryTitle(summary))
+    if (!normalized) continue
+    if (normalized === title) {
+      seen.add(id)
+      buckets.exact.push(candidateOf(id, summary))
+      continue
+    }
+    if (wantBase && stripForkSuffix(normalized) === wantBase) {
+      seen.add(id)
+      buckets.base.push(candidateOf(id, summary))
+      continue
+    }
+    if (normalized.indexOf(title) >= 0 || title.indexOf(normalized) >= 0) {
+      seen.add(id)
+      buckets.partial.push(candidateOf(id, summary))
+    }
+  }
+  return buckets
+}
+
+/** The tightest non-empty bucket, or `[]` when nothing matches. */
+export function pickCandidates(buckets) {
+  if (buckets.exact.length > 0) return buckets.exact
+  if (buckets.base.length > 0) return buckets.base
+  return buckets.partial
 }
 
 /**
@@ -126,14 +192,20 @@ export function pickNextSessionId(deletedId, snapshot, archivedIds) {
 }
 
 /**
- * Resolve the target session from the client's authoritative list store.
- * When `detail.sessionId` is supplied, enriches `title` and live `running`
- * state from `sessions.list` so sidebar/context-menu triggers never lose the
- * running-session warning.
+ * Resolve the delete target from an entry-point event.
+ *
+ * @param detail `{sessionId, title, running}` — the id is authoritative when
+ *   present; the title is only a display label and a legacy fallback.
+ * @returns `null` when the event carries nothing usable, otherwise
+ *   `{ status, sessionId, title, running, candidates }` where `status` is
+ *   `'resolved'` (exactly one session), `'ambiguous'` (several matches, the user
+ *   must choose), `'not-found'` (no match) or `'unknown'` (the store has not
+ *   loaded yet, so the host list decides).
  */
 export function resolveTargetFromStore(detail) {
-  const sessionId = detail.sessionId || null
-  const title = detail.title || null
+  const input = detail || {}
+  const rawId = validSessionId(input.sessionId)
+  const title = input.title || null
   const service = sessions
   let snapshot = null
   try {
@@ -145,43 +217,37 @@ export function resolveTargetFromStore(detail) {
   }
   const byId = snapshot && snapshot.byId ? snapshot.byId : {}
 
-  if (sessionId) {
-    const summary = byId[sessionId]
+  if (rawId) {
+    const summary = byId[rawId]
     return {
-      sessionId,
+      status: 'resolved',
+      // The entry point had the live session in hand: the id is authoritative,
+      // and the list snapshot may legitimately lag behind it.
+      explicit: true,
+      sessionId: rawId,
       title: title || summaryTitle(summary),
-      running: detail.running === true || summaryRunning(summary),
-      notFound: false,
+      running: input.running === true || summaryRunning(summary),
+      candidates: [],
     }
   }
 
   const want = normalizeTitle(title)
-  if (!want || !snapshot) return null
-  const wantBase = stripForkSuffix(want)
-  const ids = Object.keys(byId)
-  for (const id of ids) {
-    const session = byId[id]
-    if (session && normalizeTitle(summaryTitle(session)) === want) {
-      return { sessionId: id, title: summaryTitle(session), running: summaryRunning(session), notFound: false }
+  if (!want) return null
+  if (!snapshot) return { status: 'unknown', explicit: false, sessionId: null, title: want, running: false, candidates: [] }
+
+  const candidates = pickCandidates(titleCandidates(byId, want))
+  if (candidates.length === 0) {
+    return { status: 'not-found', explicit: false, sessionId: null, title: want, running: false, candidates: [] }
+  }
+  if (candidates.length === 1) {
+    return {
+      status: 'resolved',
+      explicit: false,
+      sessionId: candidates[0].sessionId,
+      title: candidates[0].title,
+      running: candidates[0].running,
+      candidates: [],
     }
   }
-  if (wantBase) {
-    for (const id of ids) {
-      const session = byId[id]
-      if (session && stripForkSuffix(summaryTitle(session)) === wantBase) {
-        return { sessionId: id, title: summaryTitle(session), running: summaryRunning(session), notFound: false }
-      }
-    }
-  }
-  let best = null
-  for (const id of ids) {
-    const session = byId[id]
-    const candText = summaryTitle(session)
-    if (!candText) continue
-    const candidate = normalizeTitle(candText)
-    if (candidate && (candidate.indexOf(want) >= 0 || want.indexOf(candidate) >= 0)) {
-      best = { sessionId: id, title: candText, running: summaryRunning(session), notFound: false }
-    }
-  }
-  return best
+  return { status: 'ambiguous', explicit: false, sessionId: null, title: want, running: false, candidates }
 }

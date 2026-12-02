@@ -17,16 +17,44 @@ Built for DSH **0.2.2-rc.5** (the web client and the desktop app alike); on an o
 
 **Confirmation dialog**: shows the session name and id, adds a warning when the session is running, and keeps the delete button disabled until **"I understand the consequences. Confirm deletion"** is ticked. Both entry points open the same dialog through one page event, so deleting from the sidebar never switches the conversation.
 
-**Cascade (new in v2.0.0)**
-
-- **Subagent sessions**: each descendant is interrupted and then deleted through the very same chain as its parent — log, projection cache, workspace accounting and residue included. The recursion is deduplicated by a visited set and capped at 200 sessions.
-- **Scheduled tasks**: any task that targets the session (`target.sessionId`) or involves it (`involvedSessionIds`) is deleted — leaving them behind only delivers into a session that no longer exists.
-
 **Delete chain**: the session log, the projection cache and the workspace accounting (ownership plus the pin and archive sets) are removed together, through the live storageDomain / workspaceRegistry services, so in-memory state and on-disk units stay consistent — a later flush cannot resurrect the session. After removing the log directory the chain **re-checks** the disk: the workspace accounting is only touched once the log is really gone (otherwise a half-deleted session drops into "Ungrouped"), and an incomplete removal is reported as an error instead of a silent success.
 
 **Logs are decoded frame by frame**: the JSONL backend appends one zstd frame per write, so a log file is a *concatenated* zstd stream and a single `zstdDecompressSync` call only returns the first frame. The plugin walks every frame, which is what makes the session's attachment references visible at all. The attachment GC then deletes only blobs **only this session referenced** that have been untouched for 30 minutes; if the scan cannot complete (unreadable log, above 64 MB, timeout) the GC is skipped entirely — "absent from a partial scan" never counts as "unreferenced".
 
-**Agent tools**: `workbench_session_delete` lets agents delete sessions (it reports cascade, storage and residue); `workbench_session_gc` cleans residue (ghost workspace references, projection rows without a log, empty directories, plus orphaned attachments with `attachments: true`) and defaults to a dry run.
+## Safety semantics (v2.2.0)
+
+This release does one thing: it makes an irreversible delete **stop safely** in the worst case, and report what really happened.
+
+**An incomplete scan is not an empty directory**
+
+- A failed directory read (permissions, a wrong `DSH_HOME`, a file where a directory belongs) is now "unknown" instead of "empty".
+- When the scan is incomplete the residue sweep **skips the whole round** (`skipped` + `incomplete` + the reason): no workspace references, projection rows, empty directories or attachment blobs are touched.
+- Deleting one session probes first: an unreadable sessions root answers `500 scan-incomplete` and **not one byte is deleted**.
+- A readable but genuinely empty sessions root is reported as skipped; it is never read as "every projection row is an orphan".
+
+**Startup no longer cleans anything by itself**
+
+About 10 seconds after start the plugin runs a **read-only probe** (residue found → one log line) and nothing else. Applying cleanup stays your call through `workbench_session_gc`, keeping the **dry-run → apply** two-step flow: the report lists candidates, actual removals, skips and failures separately, and "attempted" never counts as "deleted".
+
+**No deletion until the agent is provably stopped**
+
+- "Cancel requested", "idle confirmed", "runtime scope released" and "session / write handle and `SessionWriteLease` released" are recorded separately and never stand in for each other.
+- `whenIdle()` timing out (15 s by default) or rejecting, `scope.dispose()` timing out (5 s) or rejecting, or an unconfirmed handle release **aborts first**: log, projection cache and workspace accounting stay untouched, with a distinguishable status (`409 agent-idle-timeout` / `agent-scope-timeout` / `session-release-unconfirmed`) and a reason you can retry.
+- A timed-out wait never continues deleting in the background: deletion stops before acting, and a **per-session concurrent-delete guard** answers a second request with `409 delete-in-progress`, so a retry cannot race the first attempt.
+
+**A partial cascade is reported as partial**
+
+- Subagent and scheduled-task cleanup returns a structured report: `found / deleted / failed / skipped`, with duplicates and diagnostic sessions marked skipped.
+- No child failure is swallowed: the parent result carries `complete: false` (the UI says "session deleted, but some items could not be cleaned up"; the tool lists every failure), so a partial success is never dressed up as a full one.
+- A retry only handles what is still outstanding; the report never claims that already-deleted data can be restored.
+
+**Title ambiguity never picks a target**
+
+- Every normal entry point prefers, and as far as possible only sends, the stable `sessionId`; the title is display copy.
+- For the legacy title-only entry: zero matches shows "not found", exactly one match goes straight to confirmation, and **several matches show a chooser (title + session id + running badge)** — no "contains the title" or fork-suffix-stripped first hit ever opens a confirmable delete.
+- The chosen id is re-validated (safe, still listed) immediately before the request, so a stale dialog cannot delete the wrong session.
+
+**Agent tools**: `workbench_session_delete` lets agents delete sessions (it reports agent / cascade / storage / residue, plus `complete` or `PARTIAL` with per-item failures); `workbench_session_gc` cleans residue (ghost workspace references, projection rows without a log, empty directories, plus orphaned attachments with `attachments: true`) and defaults to a dry run.
 
 **Bilingual**: all copy follows the UI language (the language setting or the browser language) and switches live.
 
@@ -37,15 +65,15 @@ Built for DSH **0.2.2-rc.5** (the web client and the desktop app alike); on an o
 The plugin is published on GitHub only; it installs like any other GitHub plugin.
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.0.1
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.2.0
 dsh --profile <profile> --dump-config   # optional: confirm chameleon-session-delete is in the tree
 ```
 
-**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.0.1` into "Package name or URL" → "Install" → restart DSH.
+**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.2.0` into "Package name or URL" → "Install" → restart DSH.
 
 **Upgrading**: in the UI, uninstall and install the new version (the install dialog says so itself: there is no automatic update yet); on the command line, run `add` again with the new version — as long as the package name is unchanged, pnpm replaces the version.
 
-**v2.0.1**: documentation only (install address and credits); the code is identical to v2.0.0, so an existing v2.0.0 install only needs the tag swapped — behaviour does not change.
+**v2.2.0 changes**: the safety and reliability work described above. Behaviour changes: startup no longer applies cleanup; an agent that does not settle aborts with 409; a cascade may answer `complete: false`; an ambiguous title asks you to choose. Existing v2.0.x installs only need the tag swapped — no configuration changes.
 
 **Uninstall**
 
@@ -55,10 +83,10 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 ## Usage
 
-- To delete a session: hover a sidebar row → "…" → "Delete session", or click the trash button in the conversation header; tick the consent box, then click Delete. The client re-fetches the session list afterwards, and if the deleted session was the current one it opens the first remaining session.
-- To have an agent delete one: describe which session to delete and the agent calls `workbench_session_delete` (parameter `sessionId`: the bare id and the `session-` prefixed form both work, and UUIDs, counter ids and custom ids are all accepted). Deleting an id that does not exist answers "session not found" instead of pretending to succeed.
-- Deleting a **running** session cancels its agent and waits for quiescence (at most 15 seconds); work in progress is interrupted.
-- Ghost records left by older versions or by hand-deleting logs (orphaned workspace references, projection rows without a log, empty directories, leftover spill files and exclusive attachments) are swept about 10 seconds after DSH starts; orphaned attachments need `workbench_session_gc` (dry run first, then `dryRun: false` with `attachments: true`).
+- To delete a session: hover a sidebar row → "…" → "Delete session", or click the trash button in the conversation header; tick the consent box, then click Delete. If the title matches several sessions the dialog asks you which one first. The client re-fetches the session list afterwards, and if the deleted session was the current one it opens the first remaining session.
+- To have an agent delete one: describe which session to delete and the agent calls `workbench_session_delete` (parameter `sessionId`: the bare id and the `session-` prefixed form both work, and UUIDs, counter ids and custom ids are all accepted). Deleting an id that does not exist answers "session not found" instead of pretending to succeed; a partial cascade says `PARTIAL` and lists the failed items.
+- Deleting a **running** session cancels its agent and waits for quiescence (at most 15 seconds); work in progress is interrupted. If it does not settle within that window the delete aborts with `409` and **nothing is deleted** — just retry later.
+- Ghost records left by older versions or by hand-deleting logs (orphaned workspace references, projection rows without a log, empty directories, leftover spill files and exclusive attachments): about 10 seconds after start the plugin only **reads** and logs a hint; to clean them, have an agent run `workbench_session_gc` (dry run first, then `dryRun: false`, plus `attachments: true` for attachments).
 
 ## Development & verification
 
@@ -67,21 +95,22 @@ The sources are modular, and **the committed `src/client.js` is generated**:
 ```sh
 npm run build:client        # src/client/*.js  →  src/client.js (one classic script)
 npm run check:client        # fail when the bundle is stale
-npm test                    # bundle check + client smoke + host delete-chain smoke
+npm test                    # bundle check + client smoke + host delete-chain smoke + entry (routes/tools) smoke
 ```
 
-- `src/index.js`: route and tool registration. Both HTTP routes go through `connection.fetch` (`/api/chameleon.session.list`, `/api/chameleon.session.delete`), so DSH applies its own origin fence and cookie/token admission.
-- `src/host/`: `util` (path/id safety), `logs` (zstd frame decoding, log scan, directory removal), `attachments` (content-addressed attachment GC), `spill` (tool-output temp files), `state` (projection cache + workspace accounting), `cascade` (subagents and scheduled tasks), `core` (delete chain, session list, residue sweep).
-- `src/client/*.js`: ESM sources (`api` constants, `icons`, `locale`, `storage` for local session state, `services` for service handles and title resolution, `dialog`, `buttons`, `entry`). DSH loads a plugin's client half as **one** classic script (`window.__ModuleLoader__.load({ id, factory })`, with `require` providing `react` / `@deepseek-ai/dsh-client-ui-primitives`), so the build inlines the modules into that single file.
-- `scripts/smoke-client.mjs`: a stub loader plus a tiny React drives the whole dialog flow (confirm disabled until acknowledged → POST → list refresh → localStorage cleanup).
-- `scripts/smoke-host.mjs`: runs the real delete chain against a throwaway DSH home in the repo (zstd log decoding, exclusive blob removed, shared blob kept, GC skipped on an incomplete scan, 404/400, cascade deleting child sessions and scheduled tasks, dry-run sweep).
+- `src/index.js`: route and tool registration. Both HTTP routes go through `connection.fetch` (`/api/chameleon.session.list`, `/api/chameleon.session.delete`), so DSH applies its own origin fence and cookie/token admission; a failed delete answers `{ ok:false, error, code, details }`.
+- `src/host/`: `util` (path/id safety, the empty-vs-unknown directory distinction, bounded waits), `logs` (zstd frame decoding, completeness-aware log scans, directory removal), `attachments` (content-addressed attachment GC with a dry run), `spill` (tool-output temp files), `state` (projection cache + workspace accounting + empty-directory probing), `cascade` (structured subagent / scheduled-task reports), `core` (delete chain, session list, residue sweep, concurrent-delete guard).
+- `src/client/*.js`: ESM sources (`api` constants, `icons`, `locale`, `storage` for local session state, `services` for service handles and title-candidate resolution, `dialog`, `buttons`, `entry`). DSH loads a plugin's client half as **one** classic script (`window.__ModuleLoader__.load({ id, factory })`, with `require` providing `react` / `@deepseek-ai/dsh-client-ui-primitives`), so the build inlines the modules into that single file.
+- `scripts/smoke-client.mjs`: a stub loader plus a tiny React drives the whole dialog flow (confirm disabled until acknowledged → POST → list refresh → localStorage cleanup), and covers an ambiguous title (several candidates, explicit choice, the chosen id is POSTed), a failed delete that keeps the dialog open, the not-found / list-unavailable states, and the edge cases of local-state cleanup.
+- `scripts/smoke-host.mjs`: runs the real delete chain against throwaway DSH homes in the repo, in ten scenarios: complete scan + cascade + attachment GC; dry run writing nothing while apply removes only proven orphans; an incomplete scan deleting nothing; idle and scope timeouts aborting the delete; a log that cannot be removed keeping the workspace accounting (and succeeding on retry); cascade partial failures and duplicates reported item by item; a missing schedule service; concurrent deletes rejected; an empty sessions root reported as skipped.
+- `scripts/smoke-entry.mjs`: stubs the host-only `@deepseek-ai/dsh-tools` and verifies the two HTTP routes and both tools register, the `200/400/404/409/413` statuses and their `{ code, details }` error bodies, the complete/partial tool copy, and that the start-time probe is read-only and disposable.
 
 ## Compatibility
 
 | DSH version | Status |
 | --- | --- |
-| **0.2.2-rc.5** | Supported — verified here for routes, tools, the delete chain, cascade and the client dialog |
-| 0.2.1 – 0.2.2-rc.4 | Not supported by v2.0.0: the host now uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
+| **0.2.2-rc.5** | Supported — v2.2.0 verified on Node 26.13.1: routes, tools, the delete chain, stop confirmation, partial cascade reporting, the client dialog and ambiguity handling |
+| 0.2.1 – 0.2.2-rc.4 | Not supported by v2.x: the host uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.2.0-rc.x | Not supported, same reason; use v1.0.7 |
 | 0.1.x | Not supported: since 0.2.0 the ui-primitives icon naming and the sidebar menu slot contract both changed |
 
@@ -91,7 +120,7 @@ Node: `>=20`. The zstd decompression API only exists on Node 22.15+ / 24; on a r
 
 MIT — see [LICENSE](LICENSE) for the full text. This repository started from [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) and has been maintained independently against the DSH 0.2.x interfaces since v0.4.0; both the upstream and this repository's copyright notices are kept in the LICENSE file.
 
-**Development**: the v2.0.0 modular refactor (splitting `src/client/` and `src/host/`, plus the first cut of the cascade) was done by **Gemini 4 Hydrogen**; the follow-up fixes and verification (the single-file client bundle, frame-by-frame zstd log decoding, 400/404 semantics, real cascade deletion, and both smoke suites) were done by **DeepSeek V4.1 Flash**.
+**Development**: the v2.0.0 modular refactor (splitting `src/client/` and `src/host/`, plus the first cut of the cascade) was done by **Gemini 4 Hydrogen**; the follow-up fixes and verification (the single-file client bundle, frame-by-frame zstd log decoding, 400/404 semantics, real cascade deletion, and both smoke suites) were done by **DeepSeek V4.1 Flash**; the v2.2.0 safety work (scan-completeness accounting, stop confirmation and the concurrent-delete guard, partial-cascade reporting, ambiguity protection, and the expanded regression tests) was also done by **DeepSeek V4.1 Flash**.
 
 [← 简体中文](README.md)
 

@@ -13,13 +13,33 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { readDirSafe, sessionIdVariants, sessionsRoot } from './util.js'
+import { readDirDetailed, sessionIdVariants, sessionsRoot } from './util.js'
 
-/** Remove the session's projection-cache row (table `sessions` of the domain). */
-export async function removeProjectionRows(ctx, sessionId) {
+/** The projection-cache `sessions` table, or `null` when the service is absent. */
+export function projectionTable(ctx) {
+  const storageDomain = ctx.get('storageDomain')
+  if (!storageDomain || typeof storageDomain.get !== 'function') return null
+  try {
+    const domain = storageDomain.get('session_projcache')
+    if (!domain || typeof domain.table !== 'function') return null
+    const table = domain.table('sessions')
+    return table && typeof table.delete === 'function' ? table : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether the projection cache still holds a row for this session.
+ *
+ * @returns `true` / `false`, or `null` when a table exists but cannot be read
+ *   (unknown, never "absent"). A profile without the domain has no rows, so the
+ *   answer is a fact rather than an assumption.
+ */
+export async function projectionRowExists(ctx, sessionId) {
   const storageDomain = ctx.get('storageDomain')
   if (!storageDomain || typeof storageDomain.get !== 'function') return false
-  let table
+  let table = null
   try {
     const domain = storageDomain.get('session_projcache')
     if (!domain || typeof domain.table !== 'function') return false
@@ -27,7 +47,21 @@ export async function removeProjectionRows(ctx, sessionId) {
   } catch {
     return false
   }
-  if (!table || typeof table.delete !== 'function') return false
+  if (!table || typeof table.get !== 'function') return null
+  try {
+    for (const variant of sessionIdVariants(sessionId)) {
+      if (table.get(variant) !== undefined) return true
+    }
+    return false
+  } catch {
+    return null
+  }
+}
+
+/** Remove the session's projection-cache row (table `sessions` of the domain). */
+export async function removeProjectionRows(ctx, sessionId) {
+  const table = projectionTable(ctx)
+  if (!table) return false
   let removed = false
   for (const variant of sessionIdVariants(sessionId)) {
     try {
@@ -188,18 +222,34 @@ export async function cleanupWorkspaceAccounting(ctx, sessionId) {
   return removed
 }
 
-/** Drop project directories left empty by the deletion. */
-export function removeEmptyProjectDirs() {
+/**
+ * Project directories that hold no session anymore.
+ *
+ * Only a proven-empty listing counts: a directory that cannot be read is not
+ * reported, and its presence never causes a deletion.
+ */
+export function emptyProjectDirs() {
   const root = sessionsRoot()
-  let removed = 0
-  for (const entry of readDirSafe(root)) {
+  const empty = []
+  for (const entry of readDirDetailed(root).entries) {
     if (!entry.isDirectory()) continue
     const dir = path.join(root, entry.name)
     try {
-      if (fs.readdirSync(dir).length === 0) {
-        fs.rmdirSync(dir)
-        removed += 1
-      }
+      if (fs.readdirSync(dir).length === 0) empty.push(dir)
+    } catch {
+      /* keep scanning: an unreadable directory is not empty */
+    }
+  }
+  return empty
+}
+
+/** Drop project directories left empty by the deletion. */
+export function removeEmptyProjectDirs() {
+  let removed = 0
+  for (const dir of emptyProjectDirs()) {
+    try {
+      fs.rmdirSync(dir)
+      removed += 1
     } catch {
       /* keep scanning */
     }

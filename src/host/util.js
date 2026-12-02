@@ -12,12 +12,57 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-/** Carries an HTTP status so the route can answer 400/404/500 instead of a flat 500. */
+/**
+ * Carries an HTTP status plus a machine-readable `code` and optional structured
+ * `details`, so the route can answer 400/404/409/500 instead of a flat 500 and
+ * the caller can tell "nothing was deleted" from "partially deleted".
+ */
 export class DeleteError extends Error {
-  constructor(message, status) {
+  constructor(message, status, code = null, details = null) {
     super(message)
     this.name = 'DeleteError'
     this.status = status
+    this.code = code
+    this.details = details
+  }
+}
+
+/** One short, safe token for a thrown value (path errors carry a `code`). */
+export function errorCode(error) {
+  if (error === null || error === undefined) return 'unknown'
+  if (typeof error === 'string') return error.slice(0, 200)
+  if (typeof error.code === 'string' || typeof error.code === 'number') return String(error.code)
+  if (typeof error.message === 'string' && error.message !== '') return error.message.slice(0, 200)
+  return String(error).slice(0, 200)
+}
+
+const SETTLE_TIMEOUT = Symbol('settle-timeout')
+
+/**
+ * Await one operation for at most `ms`, reporting a timeout instead of letting it
+ * look like success. `start` is a thunk so a synchronous throw is captured too.
+ *
+ * @returns `{ ok: true, value }` on settlement, otherwise
+ *   `{ ok: false, timedOut }` — never a silent success.
+ */
+export async function settleWithin(start, ms) {
+  let timer = null
+  try {
+    const pending = Promise.resolve(typeof start === 'function' ? start() : start)
+    const value = await Promise.race([
+      pending,
+      new Promise((resolve) => {
+        // Never unref: the wait itself must keep the loop alive long enough to
+        // time out, otherwise an awaited call would never settle.
+        timer = setTimeout(() => resolve(SETTLE_TIMEOUT), ms)
+      }),
+    ])
+    if (value === SETTLE_TIMEOUT) return { ok: false, timedOut: true, error: null, value: undefined }
+    return { ok: true, timedOut: false, error: null, value }
+  } catch (error) {
+    return { ok: false, timedOut: false, error, value: undefined }
+  } finally {
+    if (timer !== null) clearTimeout(timer)
   }
 }
 
@@ -66,12 +111,28 @@ export function attachmentsRoot() {
   return path.join(dshHome(), 'attachments', 'v1')
 }
 
-export function readDirSafe(dir) {
+/**
+ * Read one directory while keeping "genuinely empty" and "could not be read"
+ * apart — the distinction the destructive scans depend on. `ENOENT` counts as an
+ * empty directory (nothing there yet); every other failure is `ok: false`.
+ */
+export function readDirDetailed(dir) {
   try {
-    return fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return []
+    return { ok: true, entries: fs.readdirSync(dir, { withFileTypes: true }), error: null, missing: false }
+  } catch (error) {
+    const code = errorCode(error)
+    if (code === 'ENOENT') return { ok: true, entries: [], error: null, missing: true }
+    return { ok: false, entries: [], error: code, missing: false }
   }
+}
+
+/**
+ * Convenience view for callers that only *read* (a failed read yields no entries,
+ * which can never cause a deletion). Anything that deletes must use
+ * {@link readDirDetailed} or one of the structured scans built on it.
+ */
+export function readDirSafe(dir) {
+  return readDirDetailed(dir).entries
 }
 
 const MAX_SESSION_ID_LENGTH = 200

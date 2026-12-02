@@ -9,10 +9,15 @@
  *
  * What it proves:
  *   1. the bundle parses as a classic script and registers a factory;
- *   2. `apply` wires the three slots with the ids/orders the shell expects;
+ *   2. `apply` wires the slots with the ids/orders the shell expects (the stub
+ *      `inject` is Cordis-shaped: a callback only runs once every dependency
+ *      exists, so the legacy sidebar fallback really is exercised);
  *   3. the dialog renders from a dispatched event, refuses to confirm before the
  *      acknowledgement checkbox, then POSTs the delete and cleans localStorage;
- *   4. the storage helpers only touch keys that name the deleted session.
+ *   4. a title matching SEVERAL sessions opens a chooser and sends nothing until
+ *      the user picks one — the chosen id, not the first match, is POSTed;
+ *   5. a failed delete keeps the dialog open with the error visible;
+ *   6. the storage helpers only touch keys that name the deleted session.
  *
  *   node scripts/smoke-client.mjs        (needs `node scripts/build-client.mjs` first)
  */
@@ -67,6 +72,8 @@ function createReact() {
     useEffect: (fn) => { cursor.effects.push(fn) },
   }
 
+  const ranEffects = new Set()
+
   function render(node, path = 'root') {
     if (node === null || node === undefined || typeof node === 'boolean') return node
     if (typeof node === 'string' || typeof node === 'number') return node
@@ -91,8 +98,6 @@ function createReact() {
     }
     return node
   }
-
-  const ranEffects = new Set()
 
   return {
     React,
@@ -141,13 +146,38 @@ function createWindow() {
 }
 
 const calls = []
-const responses = {
-  '/api/chameleon.session.list': { ok: true, sessions: [] },
-  '/api/chameleon.session.delete': { ok: true },
+const SESSION_LIST = [
+  { sessionId: 'session-target', title: 'Target session', running: false },
+  { sessionId: 'session-other', title: 'Other session', running: false },
+  { sessionId: 'session-dup-1', title: 'Dup session', running: false },
+  { sessionId: 'session-dup-2', title: 'Dup session', running: true },
+]
+
+/** Delete responses are scripted per scenario; list responses stay fast. */
+let deleteReply = () => ({ status: 200, body: { ok: true, complete: true } })
+
+const fetchStub = (url, init) => {
+  calls.push({ url, init })
+  if (url === '/api/chameleon.session.list' || url === 'api/chameleon.session.list') {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ ok: true, sessions: SESSION_LIST.map((row) => ({ ...row })) }),
+    })
+  }
+  if (url === 'api/chameleon.session.delete' || url === 'api/chameleon.session.delete') {
+    const reply = deleteReply()
+    return Promise.resolve({
+      ok: reply.status < 400,
+      status: reply.status,
+      json: () => Promise.resolve(reply.body),
+    })
+  }
+  return Promise.reject(new Error(`unexpected fetch ${url}`))
 }
 
 const { React, mount } = createReact()
-const { window, listeners } = createWindow()
+const { window } = createWindow()
 
 const primitives = {
   IconTrashOutlineRegular: function IconTrash(props) { return { type: 'svg', props: props || {} } },
@@ -179,17 +209,7 @@ const context = {
   Date,
   Math,
   Symbol,
-  fetch: (url, init) => {
-    calls.push({ url, init })
-    const body = responses[url]
-    if (!body) return Promise.reject(new Error(`unexpected fetch ${url}`))
-    const payload = JSON.parse(JSON.stringify(body))
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve(payload),
-    })
-  },
+  fetch: fetchStub,
 }
 vm.createContext(context)
 
@@ -222,10 +242,12 @@ const services = {
     list: {
       getSnapshot: () => ({
         current: 'session-target',
-        ids: ['session-target', 'session-other'],
+        ids: SESSION_LIST.map((row) => row.sessionId),
         byId: {
           'session-target': { title: 'Target session', running: false },
           'session-other': { title: 'Other session', running: false },
+          'session-dup-1': { title: 'Dup session', running: false },
+          'session-dup-2': { title: 'Dup session', running: true },
         },
       }),
     },
@@ -240,10 +262,15 @@ const services = {
 
 const ctx = {
   get: (name) => services[name],
+  // Cordis-shaped: run the callback only once every dependency is provided.
   inject(names, callback) {
     const scope = {}
-    for (const name of names) scope[name] = services[name]
-    callback(scope)
+    let ready = true
+    for (const name of names) {
+      if (!services[name]) ready = false
+      scope[name] = services[name]
+    }
+    if (ready) callback(scope)
   },
   effect: (fn) => fn(),
   slots: {
@@ -260,13 +287,13 @@ const ids = registered.map((entry) => `${entry.descriptor.name}#${entry.descript
 console.log(`  registered: ${ids.join(', ')}`)
 check('header action slot', ids.includes('conversation.session.header.actions#session-delete@30'))
 check('overlay dialog slot', ids.includes('shell.overlay#session-delete-dialog@100'))
-check('sidebar menu slot', ids.includes('sidebar.workspaces.session.menu.item#session-delete:sidebar-menu-item@500'))
+check('sidebar menu slot (contextMenus absent)', ids.includes('sidebar.workspaces.session.menu.item#session-delete:sidebar-menu-item@500'))
 
-// --- dialog flow -------------------------------------------------------------
 const dialog = registered.find((entry) => entry.descriptor.name === 'shell.overlay')
 const tree = mount(dialog.component, {})
 check('dialog renders nothing before any event', tree() === null)
 
+// --- a normal, unambiguous delete --------------------------------------------
 window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
   detail: { sessionId: 'session-target', title: 'Target session', running: false },
 }))
@@ -290,15 +317,78 @@ check('confirm enabled after acknowledgement', confirmButton?.props?.disabled ==
 confirmButton.props.onClick()
 await new Promise((resolve) => setTimeout(resolve, 10))
 
-const posted = calls.filter((call) => call.url === '/api/chameleon.session.delete')
+const posted = calls.filter((call) => call.url === 'api/chameleon.session.delete')
 check('POSTs the delete endpoint', posted.length === 1, JSON.stringify(calls.map((call) => call.url)))
 check('POSTs the target session id', posted[0]?.init?.body === JSON.stringify({ sessionId: 'session-target' }), posted[0]?.init?.body)
 check('refreshes the session list', services.sessions.refreshed === 1)
 check('opens the next surviving session', services.uiWorkspace.opened.includes('session-other'), JSON.stringify(services.uiWorkspace.opened))
 check('dialog closes after success', tree() === null)
 
-// --- storage helpers ---------------------------------------------------------
+// --- an ambiguous title must never pick by itself ----------------------------
+const before = calls.filter((call) => call.url === 'api/chameleon.session.delete').length
+window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
+  detail: { sessionId: null, title: 'Dup session', running: false },
+}))
+const ambiguous = tree()
+check('ambiguous title still opens the dialog', ambiguous && ambiguous.type === 'Modal')
+const choices = (ambiguous?.props?.children || [])
+  .filter((child) => child && typeof child === 'object' && Array.isArray(child.props?.children))
+  .map((child) => child.props.children)
+  .find((list) => list.some((entry) => entry?.props?.children?.[0]?.props?.type === 'radio'))
+const radios = choices ? choices.map((entry) => entry.props.children[0]) : []
+check('shows one radio per matching session', radios.length === 2, `radios=${radios.length}`)
+check('no candidate is preselected', radios.every((radio) => radio.props.checked === false))
+check('nothing is sent before a choice', calls.filter((call) => call.url === 'api/chameleon.session.delete').length === before)
+
+const ambiguousCheckbox = (ambiguous?.props?.children || []).find((child) => child?.type === 'label')?.props?.children?.[0]
+ambiguousCheckbox.props.onChange({ target: { checked: true } })
+check('confirm stays disabled without a selection', (tree()?.props?.footer || [])[1]?.props?.disabled === true)
+
+radios[1].props.onChange({ target: { checked: true } })
+const selected = tree()
+check('confirm enabled once a candidate is chosen', (selected?.props?.footer || [])[1]?.props?.disabled === false)
+;(selected?.props?.footer || [])[1].props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 10))
+const ambiguousPost = calls.filter((call) => call.url === 'api/chameleon.session.delete').slice(-1)[0]
+check('POSTs the chosen session id, not the first match', ambiguousPost?.init?.body === JSON.stringify({ sessionId: 'session-dup-2' }), ambiguousPost?.init?.body)
+check('ambiguous dialog closes after the chosen delete', tree() === null)
+
+// --- a failed delete keeps the dialog and shows the error --------------------
+deleteReply = () => ({ status: 500, body: { ok: false, error: 'host refused the delete' } })
+window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
+  detail: { sessionId: 'session-other', title: 'Other session', running: false },
+}))
+const failing = tree()
+const failingCheckbox = (failing?.props?.children || []).find((child) => child?.type === 'label')?.props?.children?.[0]
+failingCheckbox.props.onChange({ target: { checked: true } })
+;(tree()?.props?.footer || [])[1].props.onClick()
+await new Promise((resolve) => setTimeout(resolve, 10))
+const failedTree = tree()
+check('dialog stays open when the delete fails', failedTree !== null && failedTree.type === 'Modal')
+check('dialog shows the failure text', JSON.stringify(failedTree?.props?.children)?.includes('host refused the delete'))
+check('confirm becomes usable again for a retry', (failedTree?.props?.footer || [])[1]?.props?.disabled === false)
+deleteReply = () => ({ status: 200, body: { ok: true, complete: true } })
+window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
+  detail: { sessionId: null, title: 'No such session anywhere', running: false },
+}))
+await new Promise((resolve) => setTimeout(resolve, 10))
+const notFoundTree = tree()
+check('an unknown title opens a not-found dialog', notFoundTree !== null && JSON.stringify(notFoundTree?.props?.children)?.includes('未能在会话列表中找到该会话'))
+check('not-found dialog cannot confirm', (notFoundTree?.props?.footer || [])[1]?.props?.disabled === true)
+
+// --- resolver helpers --------------------------------------------------------
 const storageTest = exported.__test
+check('resolver rejects unsafe ids', storageTest.validSessionId('../etc') === null && storageTest.validSessionId('session-1') === 'session-1')
+const dupResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Dup session' })
+check('resolver reports ambiguity instead of a pick', dupResolved?.status === 'ambiguous' && dupResolved.candidates.length === 2, JSON.stringify(dupResolved))
+const oneResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Other session' })
+check('resolver resolves a unique title', oneResolved?.status === 'resolved' && oneResolved.sessionId === 'session-other', JSON.stringify(oneResolved))
+const missingResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Nothing matches this' })
+check('resolver reports not-found', missingResolved?.status === 'not-found', JSON.stringify(missingResolved))
+const withId = storageTest.resolveTargetFromStore({ sessionId: 'session-dup-2', title: 'ignored', running: false })
+check('resolver trusts an explicit id', withId?.status === 'resolved' && withId.sessionId === 'session-dup-2' && withId.running === true, JSON.stringify(withId))
+
+// --- storage helpers ---------------------------------------------------------
 const uuid = '11111111-2222-3333-4444-555555555555'
 window.localStorage.setItem(`dsh.conversation.session-${uuid}`, 'draft')
 window.localStorage.setItem(`dsh-sidebar:v1:session-${uuid}`, 'layout')
@@ -323,9 +413,6 @@ window.localStorage.setItem('dsh.notes.1', 'x')
 window.localStorage.setItem('dsh.conversation.session-1', 'draft-1')
 storageTest.clearClientSessionState('1')
 check('short id removes only its own key', window.localStorage.getItem('dsh.notes.1') === 'x' && window.localStorage.getItem('dsh.conversation.session-1') === null)
-
-const resolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Other session' })
-check('resolves a title-only dispatch through the store', resolved?.sessionId === 'session-other', JSON.stringify(resolved))
 
 console.log(failures === 0 ? '\nsmoke-client: all checks passed' : `\nsmoke-client: ${failures} check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

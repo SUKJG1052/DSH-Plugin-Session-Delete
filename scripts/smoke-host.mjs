@@ -2,32 +2,37 @@
 /**
  * Headless smoke test for the host delete chain.
  *
- * Runs against a throwaway DSH home inside the repo (`.tmp-test/home`), with fake
- * `storageDomain` / `workspaceRegistry` services, and exercises the paths that
- * are easy to get wrong and impossible to see from a UI:
+ * Runs against throwaway DSH homes inside the repo (`.tmp-test/<scenario>`), with
+ * fake `storageDomain` / `workspaceRegistry` / `agents` / `sessions` / `jobs` /
+ * `subagents` / `schedule` services, and exercises the paths that are easy to get
+ * wrong and impossible to see from a UI:
  *
- *   - a zstd-framed log (the real format) is decoded, so the session's attachment
- *     references are found;
- *   - a blob only the deleted session used is removed, a blob another session
- *     still references is kept;
- *   - an undecodable / unreadable other-session log skips the attachment GC
- *     instead of deleting a possibly shared blob;
- *   - the workspace accounting (pin/archive/ownership) is really cleared, and
- *     the report only claims it when it happened;
- *   - unknown ids answer 404, unsafe ids answer 400, and a session whose files
- *     cannot be removed answers 500 (never a silent success);
- *   - the residue sweep is a dry run unless asked to apply.
+ *   - the real zstd multi-frame log format is decoded, so attachment references
+ *     are found; an exclusive blob is removed, a shared one is kept;
+ *   - an incomplete scan is "unknown": the sweep deletes nothing, and a delete
+ *     aborts before touching anything;
+ *   - an agent that does not settle (idle or scope) aborts the delete with a
+ *     distinct code and leaves log, projection row and accounting intact;
+ *   - a log that cannot be removed fails the delete BEFORE the workspace
+ *     accounting is cleared, and a retry afterwards succeeds;
+ *   - cascade failures and duplicates are reported item by item and the parent
+ *     result says `complete: false`;
+ *   - a missing schedule service is reported, not silently treated as clean;
+ *   - two concurrent deletes of one session cannot race (409), and unknown ids
+ *     answer 404 while unsafe ids answer 400;
+ *   - the residue sweep is a dry run unless asked to apply, and reports
+ *     candidates, actual removals and failures separately.
  *
  *   node scripts/smoke-host.mjs
  */
-import { mkdirSync, rmSync, writeFileSync, utimesSync, existsSync, statSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
-const HOME = join(ROOT, '.tmp-test', 'home')
+const TMP = join(ROOT, '.tmp-test')
 const PROJECT = '--C-Users-test-project--'
 
 let failures = 0
@@ -39,14 +44,13 @@ const check = (label, condition, detail = '') => {
   }
 }
 
-rmSync(join(ROOT, '.tmp-test'), { recursive: true, force: true })
-mkdirSync(HOME, { recursive: true })
-process.env.DSH_HOME = HOME
+rmSync(TMP, { recursive: true, force: true })
+mkdirSync(TMP, { recursive: true })
 
 const { deleteSessionCore, listSessions, sweepOrphans } = await import('../src/host/core.js')
 const { encodeSegment } = await import('../src/host/util.js')
 
-// --- helpers -----------------------------------------------------------------
+// --- fixtures ----------------------------------------------------------------
 const OLD = new Date(Date.now() - 40 * 60 * 1000)
 const HASH_A = 'a'.repeat(64)
 const HASH_B = 'b'.repeat(64)
@@ -60,8 +64,16 @@ function encodeLog(lines) {
   return Buffer.concat(parts.map((part) => zlib.zstdCompressSync(Buffer.from(part, 'utf8'))))
 }
 
-function writeSession(id, lines) {
-  const dir = join(HOME, 'sessions', PROJECT, encodeSegment(id))
+function newHome(name) {
+  const home = join(TMP, name)
+  rmSync(home, { recursive: true, force: true })
+  mkdirSync(home, { recursive: true })
+  process.env.DSH_HOME = home
+  return home
+}
+
+function writeSession(home, id, lines = [{ type: 'message' }], project = PROJECT) {
+  const dir = join(home, 'sessions', project, encodeSegment(id))
   mkdirSync(dir, { recursive: true })
   const file = join(dir, 'session.v4.jsonl.zstd')
   writeFileSync(file, encodeLog(lines))
@@ -69,8 +81,8 @@ function writeSession(id, lines) {
   return dir
 }
 
-function writeBlob(hash) {
-  const dir = join(HOME, 'attachments', 'v1', 'objects', hash.slice(0, 2))
+function writeBlob(home, hash) {
+  const dir = join(home, 'attachments', 'v1', 'objects', hash.slice(0, 2))
   mkdirSync(dir, { recursive: true })
   const file = join(dir, hash)
   writeFileSync(file, 'blob')
@@ -78,157 +90,511 @@ function writeBlob(hash) {
   return file
 }
 
+/** One Ctrl-C-safe way to fail a specific directory removal. */
+let removalBlockMarker = null
+const realRmSync = fs.rmSync
+function installRemovalBlock(marker) {
+  removalBlockMarker = marker
+  fs.rmSync = (target, options) => {
+    if (removalBlockMarker !== null && String(target).includes(removalBlockMarker)) {
+      const error = new Error(`EBUSY: resource busy or locked, rm '${target}'`)
+      error.code = 'EBUSY'
+      throw error
+    }
+    return realRmSync(target, options)
+  }
+}
+function clearRemovalBlock() {
+  removalBlockMarker = null
+  fs.rmSync = realRmSync
+}
+
 // --- fake services -----------------------------------------------------------
-const projRows = new Map()
-const projTable = {
-  entries: () => Array.from(projRows.entries()),
-  get: (id) => projRows.get(id),
-  delete: (id) => { projRows.delete(id) },
+function createHarness(options = {}) {
+  const state = {
+    projRows: new Map(options.projRows || []),
+    workspaces: new Map((options.workspaces || []).map(([id, record]) => [id, { ...record }])),
+    pinned: new Set(options.pinned || []),
+    archived: new Set(options.archived || []),
+    agents: new Map(),
+    jobs: [],
+    jobsKilled: [],
+    descendants: new Map(),
+    interrupted: [],
+    scheduleTasks: [],
+    scheduleFails: new Set(),
+    deletedTasks: [],
+    scheduleAvailable: options.scheduleAvailable !== false,
+    subagentsAvailable: options.subagentsAvailable !== false,
+    sessions: new Map(),
+    sessionsAvailable: options.sessionsAvailable !== false,
+    flushes: 0,
+  }
+
+  const projTable = {
+    entries: () => Array.from(state.projRows.entries()),
+    get: (id) => state.projRows.get(id),
+    delete: (id) => { state.projRows.delete(id) },
+  }
+
+  const workspaceTable = {
+    entries: () => Array.from(state.workspaces.entries()),
+    put: (id, record) => { state.workspaces.set(id, record) },
+  }
+
+  const globalHandle = {
+    get: () => ({
+      archivedSessionIds: [...state.archived],
+      pinnedSessionIds: [...state.pinned],
+      workspaceIds: [...state.workspaces.keys()],
+      initialized: true,
+    }),
+    set: (next) => {
+      if (Array.isArray(next.archivedSessionIds)) state.archived = new Set(next.archivedSessionIds)
+      if (Array.isArray(next.pinnedSessionIds)) state.pinned = new Set(next.pinnedSessionIds)
+    },
+  }
+
+  const registry = {
+    get pinnedSessionIds() { return [...state.pinned] },
+    get archivedSessionIds() { return [...state.archived] },
+    list: () => [...state.workspaces.entries()].map(([workspaceId, record]) => ({
+      workspaceId,
+      sessionIds: [...record.sessionIds],
+      detachSession(sessionId) {
+        record.sessionIds = record.sessionIds.filter((id) => id !== sessionId)
+        return Promise.resolve()
+      },
+    })),
+    unpinSession: (id) => { state.pinned.delete(id); return Promise.resolve() },
+    unarchiveSession: (id) => { state.archived.delete(id); return Promise.resolve() },
+  }
+
+  const sessions = {
+    get: (id) => {
+      const entry = state.sessions.get(id)
+      return entry ? entry.session : undefined
+    },
+    flush: async () => { state.flushes += 1; return true },
+    store: {
+      get: (id) => state.sessions.get(id),
+      delete: (id) => { state.sessions.delete(id) },
+    },
+    detachEntered: (entry) => {
+      for (const [key, value] of state.sessions) {
+        if (value === entry) state.sessions.delete(key)
+      }
+    },
+  }
+
+  const agents = { get: (id) => state.agents.get(id) }
+
+  const jobs = {
+    list: (owner) => state.jobs.filter((job) => job.owner === owner),
+    kill: (id) => {
+      const job = state.jobs.find((entry) => entry.id === id)
+      if (!job) return 'missing'
+      job.status = 'stopping'
+      state.jobsKilled.push(id)
+      return 'requested'
+    },
+  }
+
+  const subagents = {
+    listDescendants: async (root) => {
+      for (const variant of [root, String(root).replace(/^session-/, ''), `session-${String(root).replace(/^session-/, '')}`]) {
+        if (state.descendants.has(variant)) return state.descendants.get(variant)
+      }
+      return []
+    },
+    interrupt: (id) => { state.interrupted.push(id) },
+  }
+
+  const schedule = {
+    catalog: async () => state.scheduleTasks,
+    edit: async ({ id, action }) => {
+      if (action !== 'delete') return
+      if (state.scheduleFails.has(id)) throw new Error('schedule edit refused')
+      state.deletedTasks.push(id)
+    },
+  }
+
+  const ctx = {
+    get(service) {
+      if (service === 'storageDomain') {
+        return {
+          get(domain) {
+            if (domain === 'session_projcache') return { table: () => projTable }
+            if (domain === 'workspace') return { table: () => workspaceTable, global: globalHandle }
+            return null
+          },
+        }
+      }
+      if (service === 'workspaceRegistry') return registry
+      if (service === 'subagents') return state.subagentsAvailable ? subagents : undefined
+      if (service === 'schedule') return state.scheduleAvailable ? schedule : undefined
+      if (service === 'agents') return agents
+      if (service === 'sessions') return state.sessionsAvailable ? sessions : undefined
+      if (service === 'jobs') return jobs
+      return undefined
+    },
+  }
+
+  return { ctx, state }
 }
 
-const workspaceRecords = new Map([['w1', { sessionIds: ['keep-me'] }]])
-const globalState = { archivedSessionIds: [], pinnedSessionIds: [], workspaceIds: ['w1'], initialized: true }
-const workspaceTable = {
-  entries: () => Array.from(workspaceRecords.entries()),
-  put: (id, record) => { workspaceRecords.set(id, record) },
-}
-const globalHandle = {
-  get: () => globalState,
-  set: (next) => { Object.assign(globalState, next) },
-}
-
-const pinned = new Set()
-const archived = new Set()
-const registry = {
-  get pinnedSessionIds() { return [...pinned] },
-  get archivedSessionIds() { return [...archived] },
-  list: () => [...workspaceRecords.entries()].map(([workspaceId, record]) => ({
-    workspaceId,
-    sessionIds: [...record.sessionIds],
-    detachSession(sessionId) {
-      record.sessionIds = record.sessionIds.filter((id) => id !== sessionId)
+/** An agent stub with a controllable settle/dispose behavior. */
+function makeAgent({ idle = 'resolve', dispose = 'resolve' } = {}) {
+  return {
+    canceled: false,
+    cancel() { this.canceled = true },
+    whenIdle() {
+      if (idle === 'timeout') return new Promise(() => {})
+      if (idle === 'reject') return Promise.reject(new Error('idle rejected'))
       return Promise.resolve()
     },
-  })),
-  unpinSession: (id) => { pinned.delete(id); return Promise.resolve() },
-  unarchiveSession: (id) => { archived.delete(id); return Promise.resolve() },
-}
-
-const ctx = {
-  get: (service) => {
-    if (service === 'storageDomain') {
-      return {
-        get: (domain) => {
-          if (domain === 'session_projcache') return { table: () => projTable }
-          if (domain === 'workspace') return { table: () => workspaceTable, global: globalHandle }
-          return null
+    ctx: {
+      fiber: {
+        dispose() {
+          if (dispose === 'timeout') return new Promise(() => {})
+          if (dispose === 'reject') return Promise.reject(new Error('dispose rejected'))
+          return Promise.resolve()
         },
-      }
-    }
-    if (service === 'workspaceRegistry') return registry
-    if (service === 'subagents') return subagents
-    if (service === 'schedule') return schedule
-    return undefined
-  },
+      },
+    },
+  }
 }
 
-// --- cascade stubs -----------------------------------------------------------
-const CHILD = 'ffffffff-1111-2222-3333-444444444444'
-const GRANDCHILD = '99999999-1111-2222-3333-444444444444'
-const interrupted = []
-const rootIsTarget = (root) => root === TARGET || root === `session-${TARGET}`
-const subagents = {
-  listDescendants: async (root) => (rootIsTarget(root)
-    ? [{ kind: 'child', id: CHILD, depth: 1 }, { kind: 'diagnostic', id: 'diag-1', depth: 1 }]
-    : []),
-  interrupt: (id) => { interrupted.push(id) },
+const expectReject = async (promise) => {
+  try {
+    await promise
+    return null
+  } catch (error) {
+    return error
+  }
 }
-const deletedTasks = []
-const schedule = {
-  catalog: async () => [
-    { id: 'task-target', target: { kind: 'session', sessionId: TARGET } },
-    { id: 'task-other', target: { kind: 'session', sessionId: OTHER } },
-    { id: 'task-child', involvedSessionIds: [CHILD] },
-  ],
-  edit: async ({ id, action }) => { if (action === 'delete') deletedTasks.push(id) },
-}
-
-// --- fixture -----------------------------------------------------------------
-const TARGET = 'aaaaaaaa-1111-2222-3333-444444444444'
-const OTHER = 'bbbbbbbb-1111-2222-3333-444444444444'
-const SHARED = 'cccccccc-1111-2222-3333-444444444444'
-
-const targetDir = writeSession(TARGET, [{ type: 'message', attachments: [`sha256:${HASH_A}`] }])
-const otherDir = writeSession(OTHER, [{ type: 'message', attachments: [`sha256:${HASH_B}`] }])
-const childDir = writeSession(CHILD, [{ type: 'message', note: 'child of the target' }])
-const blobA = writeBlob(HASH_A)
-const blobB = writeBlob(HASH_B)
-projRows.set(TARGET, { rows: { title: { val: 'Target session' } }, identity: { createdAt: '2026-01-01T00:00:00Z' } })
-projRows.set(SHARED, { rows: { title: { val: 'Ghost session' } }, identity: {} })
-pinned.add(TARGET)
-archived.add(TARGET)
-workspaceRecords.set('w1', { sessionIds: [TARGET, 'keep-me'] })
-writeSession(SHARED, [{ note: 'no log dir after hand deletion? (kept on purpose)' }])
-rmSync(join(HOME, 'sessions', PROJECT, encodeSegment(SHARED)), { recursive: true, force: true })
 
 console.log('host delete chain')
 
-// --- list --------------------------------------------------------------------
-const listed = await listSessions(ctx)
-check('lists projection rows', listed.length === 2, JSON.stringify(listed.map((row) => row.sessionId)))
-check('carries the title', listed.some((row) => row.title === 'Target session'))
+// =============================================================================
+// 1. Happy path: full cascade, storage, accounting, attachments.
+// =============================================================================
+{
+  console.log('\n1) complete scan + cascade + attachments')
+  const home = newHome('happy')
+  const TARGET = 'aaaaaaaa-1111-2222-3333-444444444444'
+  const OTHER = 'bbbbbbbb-1111-2222-3333-444444444444'
+  const CHILD = 'ffffffff-1111-2222-3333-444444444444'
+  const SHARED = 'cccccccc-1111-2222-3333-444444444444'
 
-// --- delete ------------------------------------------------------------------
-const result = await deleteSessionCore(ctx, `session-${TARGET}`)
-check('reports ok', result.ok === true)
-check('removes the log directory', !existsSync(targetDir))
-check('keeps the other session log', existsSync(otherDir))
-check('removes the projection row', !projRows.has(TARGET))
-check('clears the pin', !pinned.has(TARGET))
-check('clears the archive flag', !archived.has(TARGET))
-check('clears workspace ownership', !workspaceRecords.get('w1').sessionIds.includes(TARGET))
-check('keeps unrelated workspace members', workspaceRecords.get('w1').sessionIds.includes('keep-me'))
-check('reports workspaceRemoved', result.workspaceRemoved === true)
-check('removes the exclusive attachment blob', !existsSync(blobA))
-check('keeps the still-referenced blob', existsSync(blobB))
-check('attachment report counts the removal', result.attachments?.removed === 1, JSON.stringify(result.attachments))
-check('attachment GC was not skipped', result.attachments?.skipped === false)
+  const targetDir = writeSession(home, TARGET, [{ type: 'message', attachments: [`sha256:${HASH_A}`] }])
+  const otherDir = writeSession(home, OTHER, [{ type: 'message', attachments: [`sha256:${HASH_B}`] }])
+  const childDir = writeSession(home, CHILD, [{ type: 'message', note: 'child of the target' }])
+  const blobA = writeBlob(home, HASH_A)
+  const blobB = writeBlob(home, HASH_B)
 
-// --- cascade -----------------------------------------------------------------
-check('interrupts the live subagent', interrupted.includes(CHILD), JSON.stringify(interrupted))
-check('deletes the child session log', !existsSync(childDir))
-check('removes tasks naming the session', deletedTasks.includes('task-target') && deletedTasks.includes('task-child'), JSON.stringify(deletedTasks))
-check('keeps tasks of other sessions', !deletedTasks.includes('task-other'), JSON.stringify(deletedTasks))
-check('cascade report matches', result.cascade.subagents === 1 && result.cascade.childSessions === 1 && result.cascade.schedules === 1, JSON.stringify(result.cascade))
+  const harness = createHarness({
+    projRows: [
+      [TARGET, { rows: { title: { val: 'Target session' } }, identity: { createdAt: '2026-01-01T00:00:00Z' } }],
+      [SHARED, { rows: { title: { val: 'Ghost session' } }, identity: {} }],
+    ],
+    workspaces: [['w1', { sessionIds: [TARGET, 'keep-me'] }]],
+    pinned: [TARGET],
+    archived: [TARGET],
+  })
+  const { ctx, state } = harness
+  state.sessions.set(TARGET, { session: { id: TARGET } })
+  state.descendants.set(TARGET, [
+    { kind: 'child', id: CHILD, depth: 1 },
+    { kind: 'diagnostic', id: 'diag-1', depth: 1 },
+  ])
+  state.scheduleTasks = [
+    { id: 'task-target', target: { kind: 'session', sessionId: TARGET } },
+    { id: 'task-other', target: { kind: 'session', sessionId: OTHER } },
+    { id: 'task-child', involvedSessionIds: [CHILD] },
+  ]
+  state.jobs = [{ id: 'job-1', owner: TARGET, status: 'running' }]
 
-// --- 404 / 400 ---------------------------------------------------------------
-await deleteSessionCore(ctx, TARGET).then(
-  () => check('second delete answers 404', false, 'resolved instead of throwing'),
-  (error) => check('second delete answers 404', error.status === 404, `status=${error.status}`),
-)
-await deleteSessionCore(ctx, '../etc').then(
-  () => check('unsafe id answers 400', false, 'resolved instead of throwing'),
-  (error) => check('unsafe id answers 400', error.status === 400, `status=${error.status}`),
-)
+  const listed = await listSessions(ctx)
+  check('lists projection rows', listed.length === 2, JSON.stringify(listed.map((row) => row.sessionId)))
+  check('carries the title', listed.some((row) => row.title === 'Target session'))
 
-// --- incomplete scan keeps blobs --------------------------------------------
-const HASH_C = 'c'.repeat(64)
-const bigDir = writeSession('dddddddd-1111-2222-3333-444444444444', [{ attachments: [`sha256:${HASH_C}`] }])
-const blobC = writeBlob(HASH_C)
-// A second, unreadable log: the scan cannot prove what it references.
-writeFileSync(join(otherDir, 'session.v9.jsonl.zstd'), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02]))
-const incomplete = await deleteSessionCore(ctx, 'dddddddd-1111-2222-3333-444444444444')
-check('skips attachment GC on an incomplete scan', incomplete.attachments?.skipped === true, JSON.stringify(incomplete.attachments))
-check('keeps the blob when the scan is incomplete', existsSync(blobC) && existsSync(bigDir) === false)
+  const result = await deleteSessionCore(ctx, `session-${TARGET}`)
+  check('reports ok and complete', result.ok === true && result.complete === true, JSON.stringify(result.failures))
+  check('removes the log directory', !existsSync(targetDir))
+  check('verifies the log removal', result.storage.logVerified === true)
+  check('keeps the other session log', existsSync(otherDir))
+  check('removes the projection row', !state.projRows.has(TARGET))
+  check('clears the pin', !state.pinned.has(TARGET))
+  check('clears the archive flag', !state.archived.has(TARGET))
+  check('clears workspace ownership', !state.workspaces.get('w1').sessionIds.includes(TARGET))
+  check('keeps unrelated workspace members', state.workspaces.get('w1').sessionIds.includes('keep-me'))
+  check('reports workspaceRemoved', result.storage.workspaceRemoved === true)
+  check('detaches the live session', result.detached === true && !state.sessions.has(TARGET))
+  check('confirms the writer lease is released', result.session.lease === 'released', JSON.stringify(result.session))
+  check('flushes the live session first', state.flushes === 1)
+  check('kills the running job', result.jobs.killed === 1 && state.jobsKilled.includes('job-1'))
+  check('removes the exclusive attachment blob', !existsSync(blobA))
+  check('keeps the still-referenced blob', existsSync(blobB))
+  check('attachment report counts the removal', result.residue.attachments?.removed === 1, JSON.stringify(result.residue.attachments))
+  check('attachment GC was not skipped', result.residue.attachments?.skipped === false)
+  check('interrupts the live subagent', state.interrupted.includes(CHILD))
+  check('deletes the child session log', !existsSync(childDir))
+  check('removes tasks naming the session', state.deletedTasks.includes('task-target') && state.deletedTasks.includes('task-child'), JSON.stringify(state.deletedTasks))
+  check('keeps tasks of other sessions', !state.deletedTasks.includes('task-other'))
+  check('cascade report matches', result.cascade.subagents.deleted === 1 && result.cascade.schedules.deleted === 1 && result.cascade.childSessions === 1, JSON.stringify(result.cascade))
+  check('skips the diagnostic descendant', result.cascade.subagents.skipped.some((entry) => entry.id === 'diag-1'), JSON.stringify(result.cascade.subagents))
 
-// --- sweep -------------------------------------------------------------------
-const ghostPinned = 'eeeeeeee-1111-2222-3333-444444444444'
-pinned.add(ghostPinned)
-const dry = await sweepOrphans(ctx, { dryRun: true })
-check('dry run reports the ghost pin', dry.accountingRemoved >= 1, JSON.stringify(dry))
-check('dry run keeps the ghost pin', pinned.has(ghostPinned))
-const applied = await sweepOrphans(ctx, { dryRun: false })
-check('apply removes the ghost pin', !pinned.has(ghostPinned), JSON.stringify(applied))
+  const again = await expectReject(deleteSessionCore(ctx, TARGET))
+  check('second delete answers 404', again?.status === 404 && again?.code === 'not-found', `status=${again?.status} code=${again?.code}`)
+  const unsafe = await expectReject(deleteSessionCore(ctx, '../etc'))
+  check('unsafe id answers 400', unsafe?.status === 400 && unsafe?.code === 'invalid-id', `status=${unsafe?.status}`)
+}
+
+// =============================================================================
+// 2. A complete scan: dry run reports, apply removes only proven orphans.
+// =============================================================================
+{
+  console.log('\n2) dry run writes nothing; apply removes only orphans')
+  const home = newHome('dry-run')
+  writeSession(home, 'real-1')
+  mkdirSync(join(home, 'sessions', '--empty-project--'), { recursive: true })
+  const harness = createHarness({
+    projRows: [['real-1', {}], ['ghost-proj', {}]],
+    workspaces: [['w1', { sessionIds: ['ghost-member'] }]],
+    pinned: ['ghost-pin'],
+    archived: ['ghost-archive'],
+  })
+  const { ctx, state } = harness
+
+  const dry = await sweepOrphans(ctx, { dryRun: true })
+  check('dry run is not skipped', dry.skipped === false && dry.incomplete === false, JSON.stringify(dry.reason))
+  check('dry run lists the projection candidate', dry.candidates.projRows.includes('ghost-proj'), JSON.stringify(dry.candidates.projRows))
+  check('dry run lists accounting candidates', dry.candidates.accounting.length === 3, JSON.stringify(dry.candidates.accounting))
+  check('dry run lists the empty project dir', dry.candidates.emptyDirs.length === 1, JSON.stringify(dry.candidates.emptyDirs))
+  check('dry run reports no removals', dry.removed.projRows === 0 && dry.removed.accounting === 0 && dry.applied === false)
+  check('dry run keeps the projection row', state.projRows.has('ghost-proj'))
+  check('dry run keeps the ghost pin', state.pinned.has('ghost-pin'))
+  check('dry run keeps the workspace member', state.workspaces.get('w1').sessionIds.includes('ghost-member'))
+  check('dry run keeps the empty project dir', existsSync(join(home, 'sessions', '--empty-project--')))
+
+  const dryAttachments = await sweepOrphans(ctx, { dryRun: true, attachments: true })
+  check('attachment dry run reports candidates without deleting', dryAttachments.candidates.attachments !== null && dryAttachments.removed.attachments === null, JSON.stringify(dryAttachments.candidates.attachments))
+
+  const applied = await sweepOrphans(ctx, { dryRun: false })
+  check('apply removes the projection row', !state.projRows.has('ghost-proj'), JSON.stringify(applied.failures))
+  check('apply removes the ghost accounting', !state.pinned.has('ghost-pin') && !state.archived.has('ghost-archive') && !state.workspaces.get('w1').sessionIds.includes('ghost-member'))
+  check('apply counts what it removed', applied.removed.projRows === 1 && applied.removed.accounting === 3, JSON.stringify(applied.removed))
+  check('apply removes the empty project dir', !existsSync(join(home, 'sessions', '--empty-project--')))
+  check('apply keeps real sessions', state.projRows.has('real-1') && existsSync(join(home, 'sessions', PROJECT, 'real-1')))
+}
+
+// =============================================================================
+// 3. An unreadable scan is "unknown": nothing is deleted.
+// =============================================================================
+{
+  console.log('\n3) incomplete scan deletes nothing')
+  const home = newHome('incomplete')
+  // A file where the sessions root belongs: readdir fails with ENOTDIR.
+  writeFileSync(join(home, 'sessions'), 'not a directory')
+  const harness = createHarness({
+    projRows: [['ghost-proj', {}]],
+    workspaces: [['w1', { sessionIds: ['ghost-member'] }]],
+    pinned: ['ghost-pin'],
+  })
+  const { ctx, state } = harness
+
+  const swept = await sweepOrphans(ctx, { dryRun: false })
+  check('sweep is skipped', swept.skipped === true)
+  check('sweep is marked incomplete', swept.incomplete === true && typeof swept.reason === 'string', JSON.stringify(swept.reason))
+  check('sweep keeps the projection row', state.projRows.has('ghost-proj'))
+  check('sweep keeps the ghost pin', state.pinned.has('ghost-pin'))
+  check('sweep keeps the workspace member', state.workspaces.get('w1').sessionIds.includes('ghost-member'))
+
+  const denied = await expectReject(deleteSessionCore(ctx, 'ghost-proj'))
+  check('delete aborts on an incomplete scan', denied?.status === 500 && denied?.code === 'scan-incomplete', `status=${denied?.status} code=${denied?.code}`)
+  check('abort keeps the projection row', state.projRows.has('ghost-proj'))
+  check('abort keeps the ghost pin', state.pinned.has('ghost-pin'))
+}
+
+// =============================================================================
+// 4. An agent that never settles aborts before any deletion.
+// =============================================================================
+{
+  console.log('\n4) idle timeout aborts the delete')
+  const home = newHome('idle-timeout')
+  const TARGET = '11111111-1111-2222-3333-444444444444'
+  const dir = writeSession(home, TARGET)
+  const harness = createHarness({
+    projRows: [[TARGET, {}]],
+    workspaces: [['w1', { sessionIds: [TARGET] }]],
+    pinned: [TARGET],
+    archived: [TARGET],
+  })
+  const { ctx, state } = harness
+  const agent = makeAgent({ idle: 'timeout' })
+  state.agents.set(TARGET, agent)
+  state.sessions.set(TARGET, { session: { id: TARGET } })
+
+  const error = await expectReject(deleteSessionCore(ctx, TARGET, { stopTimeoutMs: 60 }))
+  check('answers 409 / agent-idle-timeout', error?.status === 409 && error?.code === 'agent-idle-timeout', `status=${error?.status} code=${error?.code}`)
+  check('confirms nothing was deleted', /nothing was deleted/.test(error?.message || ''), error?.message)
+  check('requests the cancel', agent.canceled === true)
+  check('keeps the log directory', existsSync(dir))
+  check('keeps the projection row', state.projRows.has(TARGET))
+  check('keeps the pin', state.pinned.has(TARGET))
+  check('keeps the archive flag', state.archived.has(TARGET))
+  check('keeps workspace ownership', state.workspaces.get('w1').sessionIds.includes(TARGET))
+  check('keeps the live session registered', state.sessions.has(TARGET))
+}
+
+// =============================================================================
+// 5. A scope disposal timeout aborts the delete too.
+// =============================================================================
+{
+  console.log('\n5) dispose timeout aborts the delete')
+  const home = newHome('dispose-timeout')
+  const TARGET = '22222222-1111-2222-3333-444444444444'
+  const dir = writeSession(home, TARGET)
+  const harness = createHarness({ projRows: [[TARGET, {}]], pinned: [TARGET] })
+  const { ctx, state } = harness
+  const agent = makeAgent({ idle: 'resolve', dispose: 'timeout' })
+  state.agents.set(TARGET, agent)
+
+  const error = await expectReject(deleteSessionCore(ctx, TARGET, { stopTimeoutMs: 200, disposeTimeoutMs: 60 }))
+  check('answers 409 / agent-scope-timeout', error?.status === 409 && error?.code === 'agent-scope-timeout', `status=${error?.status} code=${error?.code}`)
+  check('keeps the log directory', existsSync(dir))
+  check('keeps the projection row', state.projRows.has(TARGET))
+  check('keeps the pin', state.pinned.has(TARGET))
+}
+
+// =============================================================================
+// 6. A log that cannot be removed keeps the workspace accounting, then retries.
+// =============================================================================
+{
+  console.log('\n6) log removal failure keeps accounting; retry succeeds')
+  const home = newHome('log-failure')
+  const TARGET = 'blocked-rm-target-3333-4444'
+  const dir = writeSession(home, TARGET)
+  const harness = createHarness({
+    projRows: [[TARGET, {}]],
+    workspaces: [['w1', { sessionIds: [TARGET] }]],
+    pinned: [TARGET],
+    archived: [TARGET],
+  })
+  const { ctx, state } = harness
+
+  installRemovalBlock(TARGET)
+  let error = null
+  try {
+    error = await expectReject(deleteSessionCore(ctx, TARGET))
+  } finally {
+    clearRemovalBlock()
+  }
+  check('answers 500 / log-removal-failed', error?.status === 500 && error?.code === 'log-removal-failed', `status=${error?.status} code=${error?.code}`)
+  check('keeps the log directory', existsSync(dir))
+  check('keeps the pin (accounting not cleared)', state.pinned.has(TARGET))
+  check('keeps the archive flag', state.archived.has(TARGET))
+  check('keeps workspace ownership', state.workspaces.get('w1').sessionIds.includes(TARGET))
+
+  const retried = await deleteSessionCore(ctx, TARGET)
+  check('retry succeeds after the block is gone', retried.ok === true && retried.complete === true, JSON.stringify(retried.failures))
+  check('retry removes the log', !existsSync(dir))
+  check('retry clears the pin', !state.pinned.has(TARGET))
+  check('retry clears workspace ownership', !state.workspaces.get('w1').sessionIds.includes(TARGET))
+}
+
+// =============================================================================
+// 7. Cascade partial failures and duplicates are reported, not hidden.
+// =============================================================================
+{
+  console.log('\n7) cascade partial failure reporting')
+  const home = newHome('cascade-partial')
+  const TARGET = '33333333-1111-2222-3333-444444444444'
+  const CHILD = 'ffffffff-1111-2222-3333-444444444444'
+  const targetDir = writeSession(home, TARGET)
+  const childDir = writeSession(home, CHILD)
+  const harness = createHarness({ projRows: [[TARGET, {}]] })
+  const { ctx, state } = harness
+  state.descendants.set(TARGET, [
+    { kind: 'child', id: '../evil' },
+    { kind: 'child', id: CHILD },
+    { kind: 'child', id: CHILD },
+  ])
+  state.scheduleTasks = [
+    { id: 'task-a', target: { kind: 'session', sessionId: TARGET } },
+    { id: 'task-b', target: { kind: 'session', sessionId: TARGET } },
+  ]
+  state.scheduleFails = new Set(['task-b'])
+
+  const result = await deleteSessionCore(ctx, TARGET)
+  check('parent is still deleted', result.ok === true && !existsSync(targetDir))
+  check('parent reports partial', result.complete === false && result.partial === true)
+  check('child failure is itemised', result.failures.some((entry) => entry.stage === 'subagent' && entry.id === '../evil'), JSON.stringify(result.failures))
+  check('schedule failure is itemised', result.failures.some((entry) => entry.stage === 'schedule' && entry.id === 'task-b'), JSON.stringify(result.failures))
+  check('duplicate child is reported as skipped', result.cascade.subagents.skipped.some((entry) => entry.id === CHILD && entry.reason === 'duplicate'), JSON.stringify(result.cascade.subagents.skipped))
+  check('one child was deleted', result.cascade.childSessions === 1 && !existsSync(childDir), JSON.stringify(result.cascade))
+  check('failedChildIds names the failed child', result.cascade.failedChildIds.includes('../evil'), JSON.stringify(result.cascade.failedChildIds))
+  check('the healthy task was deleted', state.deletedTasks.includes('task-a') && !state.deletedTasks.includes('task-b'))
+}
+
+// =============================================================================
+// 8. A missing schedule service is reported, not treated as clean.
+// =============================================================================
+{
+  console.log('\n8) missing schedule service')
+  const home = newHome('no-schedule')
+  const TARGET = '44444444-1111-2222-3333-444444444444'
+  writeSession(home, TARGET)
+  const harness = createHarness({ projRows: [[TARGET, {}]], scheduleAvailable: false })
+  const { ctx } = harness
+
+  const result = await deleteSessionCore(ctx, TARGET)
+  check('delete still succeeds', result.ok === true && result.complete === true)
+  check('schedule service is reported as unavailable', result.cascade.schedules.available === false)
+  check('a warning names the missing service', result.warnings.includes('schedule-service-unavailable'), JSON.stringify(result.warnings))
+}
+
+// =============================================================================
+// 9. Concurrent deletes of one session cannot race.
+// =============================================================================
+{
+  console.log('\n9) concurrent delete protection')
+  const home = newHome('concurrent')
+  const TARGET = '55555555-1111-2222-3333-444444444444'
+  const dir = writeSession(home, TARGET)
+  const harness = createHarness({ projRows: [[TARGET, {}]] })
+  const { ctx, state } = harness
+  state.agents.set(TARGET, {
+    canceled: false,
+    cancel() { this.canceled = true },
+    whenIdle: () => new Promise((resolve) => setTimeout(resolve, 80)),
+    ctx: { fiber: { dispose: () => Promise.resolve() } },
+  })
+
+  const first = deleteSessionCore(ctx, TARGET)
+  const second = await expectReject(deleteSessionCore(ctx, TARGET))
+  check('second request answers 409 / delete-in-progress', second?.status === 409 && second?.code === 'delete-in-progress', `status=${second?.status} code=${second?.code}`)
+  const finished = await first
+  check('first request completes', finished.ok === true && !existsSync(dir))
+}
+
+// =============================================================================
+// 10. An empty but readable sessions root never reads as "everything is orphan".
+// =============================================================================
+{
+  console.log('\n10) empty sessions root is skipped')
+  const home = newHome('empty-root')
+  mkdirSync(join(home, 'sessions'), { recursive: true })
+  const harness = createHarness({ projRows: [['ghost-proj', {}]], pinned: ['ghost-pin'] })
+  const { ctx, state } = harness
+
+  const swept = await sweepOrphans(ctx, { dryRun: false })
+  check('sweep is skipped', swept.skipped === true)
+  check('sweep is not called incomplete', swept.incomplete === false, JSON.stringify(swept.reason))
+  check('sweep keeps the projection row', state.projRows.has('ghost-proj'))
+  check('sweep keeps the ghost pin', state.pinned.has('ghost-pin'))
+}
 
 console.log(failures === 0 ? '\nsmoke-host: all checks passed' : `\nsmoke-host: ${failures} check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

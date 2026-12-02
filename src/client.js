@@ -117,14 +117,19 @@ window.__ModuleLoader__.load({
     'dialog.session': '会话：',
     'dialog.sessionId': '序列号：',
     'dialog.runningWarn': '⚠ 会话正在运行',
+    'dialog.runningBadge': '运行中',
     'dialog.ack': '我已了解后果，确认删除',
+    'dialog.ambiguousDesc': '找到多个同名或相似标题的会话，无法确定要删哪一个。请从下面选择具体会话（删除只针对选中的那一个）。',
     'dialog.notFoundDesc': '未能在会话列表中找到该会话（可能已被删除或列表尚未刷新），请刷新后重试。',
+    'dialog.listUnavailable': '无法读取会话列表，暂时不能确定要删除哪一个会话。请刷新页面后重试。',
+    'dialog.staleTarget': '目标会话已失效或已不在列表中，请关闭后重新选择。',
     'dialog.runningDesc': '该会话正在运行，删除会立即停止其任务（含关联子智能体与后台任务）并永久删除，正在进行的操作将中断且无法恢复。',
     'dialog.deleteDesc': '将永久删除该会话及其本地记录（会话日志、投影缓存、工作区记账、子智能体、定时任务，以及本机临时文件与不再被其它会话引用的附件）；此操作不可恢复。',
     'button.title': '删除会话',
     'button.titleRunning': '删除会话（运行中，删除将停止任务）',
     'menu.delete': '删除会话',
     'toast.deleted': '会话已永久删除',
+    'toast.partial': '会话已删除，但部分子项未能清理（详情见删除结果）',
   }
 
   const en = {
@@ -137,14 +142,19 @@ window.__ModuleLoader__.load({
     'dialog.session': 'Session: ',
     'dialog.sessionId': 'Session ID: ',
     'dialog.runningWarn': '⚠ Session is running',
+    'dialog.runningBadge': 'running',
     'dialog.ack': 'I understand the consequences. Confirm deletion',
+    'dialog.ambiguousDesc': 'Several sessions share this title (or a similar one), so the target is ambiguous. Choose the exact session below — only that one is deleted.',
     'dialog.notFoundDesc': 'Could not find this session in the session list (it may have been deleted or the list has not refreshed yet). Please refresh and try again.',
+    'dialog.listUnavailable': 'The session list could not be read, so the target cannot be determined. Please refresh the page and try again.',
+    'dialog.staleTarget': 'The target session is no longer valid or no longer listed. Close this dialog and choose it again.',
     'dialog.runningDesc': 'This session is running. Deleting it will stop its task (including subagents and background jobs) immediately and remove it permanently; any work in progress will be interrupted and cannot be recovered.',
     'dialog.deleteDesc': 'This will permanently delete the session and its local records (session log, projection cache, workspace accounting, subagents, scheduled tasks, temporary files and attachments no other session still references). This action cannot be undone.',
     'button.title': 'Delete session',
     'button.titleRunning': 'Delete session (running — deleting will stop the task)',
     'menu.delete': 'Delete session',
     'toast.deleted': 'Session permanently deleted',
+    'toast.partial': 'Session deleted, but some items could not be cleaned up (see the delete report)',
   }
 
   /** Module-level handle to the client LocaleRuntime; refreshed by a deferred inject. */
@@ -453,7 +463,7 @@ window.__ModuleLoader__.load({
     // ---- src/client/services.js ----------------------------------------------------
     __def('services', function (exports) {
   /**
-   * Client services the entries depend on.
+   * Client services the entries depend on, plus target resolution.
    *
    *   sessions     — per-session list store (titles, running flags, retainedBy, refresh)
    *   uiWorkspace  — navigation (`openSession` / `startSession`)
@@ -463,6 +473,10 @@ window.__ModuleLoader__.load({
    * Every service may be absent at apply time (minimal compositions, deferred
    * service graph), so each is grabbed eagerly and refreshed by a deferred inject;
    * components read through these getters, never through a captured variable.
+   *
+   * Target resolution never guesses. A title is a display label, not an identity:
+   * it is only accepted when exactly ONE session matches, and several matches
+   * become an explicit choice instead of an automatic pick.
    */
 
   let sessions = null
@@ -523,6 +537,22 @@ window.__ModuleLoader__.load({
     return normalizeTitle(title).replace(/\s*\(\d+\)\s*$/, '')
   }
 
+  const UNSAFE_ID_CHARS = /[\\/:*?"<>|\u0000-\u001f]/
+
+  /**
+   * The id the host would accept as ONE path segment (same rules as the host).
+   * Anything else is never sent: a malformed target can only fail server-side.
+   */
+  function validSessionId(value) {
+    if (typeof value !== 'string') return null
+    const id = value.trim()
+    if (id === '' || id.length > 200) return null
+    if (id === '.' || id === '..') return null
+    if (UNSAFE_ID_CHARS.test(id)) return null
+    if (id.endsWith('.') || id.endsWith(' ')) return null
+    return id
+  }
+
   function summaryRunning(summary) {
     return Boolean(summary && summary.running === true)
   }
@@ -530,6 +560,52 @@ window.__ModuleLoader__.load({
   function summaryTitle(summary) {
     if (!summary) return null
     return summary.title || summary.displayTitle || null
+  }
+
+  function candidateOf(id, summary) {
+    return { sessionId: id, title: summaryTitle(summary), running: summaryRunning(summary) }
+  }
+
+  /**
+   * Collect title matches in three buckets — exact, fork-stripped exact, and
+   * substring — so the caller can take the tightest bucket that has any match.
+   * Every id appears at most once.
+   */
+  function titleCandidates(byId, want) {
+    const buckets = { exact: [], base: [], partial: [] }
+    const title = normalizeTitle(want)
+    if (!title) return buckets
+    const wantBase = stripForkSuffix(title)
+    const seen = new Set()
+    for (const id of Object.keys(byId || {})) {
+      if (typeof id !== 'string' || id === '') continue
+      if (seen.has(id)) continue
+      const summary = byId[id]
+      const normalized = normalizeTitle(summaryTitle(summary))
+      if (!normalized) continue
+      if (normalized === title) {
+        seen.add(id)
+        buckets.exact.push(candidateOf(id, summary))
+        continue
+      }
+      if (wantBase && stripForkSuffix(normalized) === wantBase) {
+        seen.add(id)
+        buckets.base.push(candidateOf(id, summary))
+        continue
+      }
+      if (normalized.indexOf(title) >= 0 || title.indexOf(normalized) >= 0) {
+        seen.add(id)
+        buckets.partial.push(candidateOf(id, summary))
+      }
+    }
+    return buckets
+  }
+
+  /** The tightest non-empty bucket, or `[]` when nothing matches. */
+  function pickCandidates(buckets) {
+    if (buckets.exact.length > 0) return buckets.exact
+    if (buckets.base.length > 0) return buckets.base
+    return buckets.partial
   }
 
   /**
@@ -580,14 +656,20 @@ window.__ModuleLoader__.load({
   }
 
   /**
-   * Resolve the target session from the client's authoritative list store.
-   * When `detail.sessionId` is supplied, enriches `title` and live `running`
-   * state from `sessions.list` so sidebar/context-menu triggers never lose the
-   * running-session warning.
+   * Resolve the delete target from an entry-point event.
+   *
+   * @param detail `{sessionId, title, running}` — the id is authoritative when
+   *   present; the title is only a display label and a legacy fallback.
+   * @returns `null` when the event carries nothing usable, otherwise
+   *   `{ status, sessionId, title, running, candidates }` where `status` is
+   *   `'resolved'` (exactly one session), `'ambiguous'` (several matches, the user
+   *   must choose), `'not-found'` (no match) or `'unknown'` (the store has not
+   *   loaded yet, so the host list decides).
    */
   function resolveTargetFromStore(detail) {
-    const sessionId = detail.sessionId || null
-    const title = detail.title || null
+    const input = detail || {}
+    const rawId = validSessionId(input.sessionId)
+    const title = input.title || null
     const service = sessions
     let snapshot = null
     try {
@@ -599,47 +681,41 @@ window.__ModuleLoader__.load({
     }
     const byId = snapshot && snapshot.byId ? snapshot.byId : {}
 
-    if (sessionId) {
-      const summary = byId[sessionId]
+    if (rawId) {
+      const summary = byId[rawId]
       return {
-        sessionId,
+        status: 'resolved',
+        // The entry point had the live session in hand: the id is authoritative,
+        // and the list snapshot may legitimately lag behind it.
+        explicit: true,
+        sessionId: rawId,
         title: title || summaryTitle(summary),
-        running: detail.running === true || summaryRunning(summary),
-        notFound: false,
+        running: input.running === true || summaryRunning(summary),
+        candidates: [],
       }
     }
 
     const want = normalizeTitle(title)
-    if (!want || !snapshot) return null
-    const wantBase = stripForkSuffix(want)
-    const ids = Object.keys(byId)
-    for (const id of ids) {
-      const session = byId[id]
-      if (session && normalizeTitle(summaryTitle(session)) === want) {
-        return { sessionId: id, title: summaryTitle(session), running: summaryRunning(session), notFound: false }
+    if (!want) return null
+    if (!snapshot) return { status: 'unknown', explicit: false, sessionId: null, title: want, running: false, candidates: [] }
+
+    const candidates = pickCandidates(titleCandidates(byId, want))
+    if (candidates.length === 0) {
+      return { status: 'not-found', explicit: false, sessionId: null, title: want, running: false, candidates: [] }
+    }
+    if (candidates.length === 1) {
+      return {
+        status: 'resolved',
+        explicit: false,
+        sessionId: candidates[0].sessionId,
+        title: candidates[0].title,
+        running: candidates[0].running,
+        candidates: [],
       }
     }
-    if (wantBase) {
-      for (const id of ids) {
-        const session = byId[id]
-        if (session && stripForkSuffix(summaryTitle(session)) === wantBase) {
-          return { sessionId: id, title: summaryTitle(session), running: summaryRunning(session), notFound: false }
-        }
-      }
-    }
-    let best = null
-    for (const id of ids) {
-      const session = byId[id]
-      const candText = summaryTitle(session)
-      if (!candText) continue
-      const candidate = normalizeTitle(candText)
-      if (candidate && (candidate.indexOf(want) >= 0 || want.indexOf(candidate) >= 0)) {
-        best = { sessionId: id, title: candText, running: summaryRunning(session), notFound: false }
-      }
-    }
-    return best
+    return { status: 'ambiguous', explicit: false, sessionId: null, title: want, running: false, candidates }
   }
-    Object.assign(exports, { sessionsService: sessionsService, uiWorkspaceService: uiWorkspaceService, workspacesService: workspacesService, contextMenusService: contextMenusService, adoptServices: adoptServices, normalizeTitle: normalizeTitle, stripForkSuffix: stripForkSuffix, isMainSession: isMainSession, pickNextSessionId: pickNextSessionId, resolveTargetFromStore: resolveTargetFromStore })
+    Object.assign(exports, { sessionsService: sessionsService, uiWorkspaceService: uiWorkspaceService, workspacesService: workspacesService, contextMenusService: contextMenusService, adoptServices: adoptServices, normalizeTitle: normalizeTitle, stripForkSuffix: stripForkSuffix, validSessionId: validSessionId, titleCandidates: titleCandidates, pickCandidates: pickCandidates, isMainSession: isMainSession, pickNextSessionId: pickNextSessionId, resolveTargetFromStore: resolveTargetFromStore })
     })
 
     // ---- src/client/dialog.js ------------------------------------------------------
@@ -652,11 +728,21 @@ window.__ModuleLoader__.load({
    * and this component owns target resolution, mandatory acknowledgement, busy
    * state, and post-delete navigation via public `sessions.list` (`retainedBy.mainView`)
    * and `uiWorkspace.openSession` / `uiWorkspace.startSession`.
+   *
+   * Resolution is deliberately conservative:
+   *   - an entry point always passes the stable `sessionId`; the title is display
+   *     copy only;
+   *   - a title-only (legacy) event that matches SEVERAL sessions opens a chooser —
+   *     it never picks one for the user, and nothing is sent until the user selects
+   *     a row and acknowledges;
+   *   - the chosen id is re-validated immediately before the request, so a stale
+   *     dialog cannot delete a different session.
    */
   const React = require('react')
+  const { Modal } = require('@deepseek-ai/dsh-client-ui-primitives')
   const { API_DELETE, API_LIST, EVENT } = __mods['api']
   const { translate, useLocaleRevision } = __mods['locale']
-  const { contextMenusService, isMainSession, normalizeTitle, pickNextSessionId, resolveTargetFromStore, sessionsService, stripForkSuffix, uiWorkspaceService, workspacesService } = __mods['services']
+  const { contextMenusService, isMainSession, normalizeTitle, pickCandidates, pickNextSessionId, resolveTargetFromStore, sessionsService, titleCandidates, uiWorkspaceService, validSessionId, workspacesService } = __mods['services']
   const { clearClientSessionState } = __mods['storage']
 
   const { createElement: h, useState, useEffect, useCallback } = React
@@ -701,6 +787,44 @@ window.__ModuleLoader__.load({
     marginTop: 10,
   }
 
+  const choiceListStyle = {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 6,
+    margin: '2px 0 10px',
+    maxHeight: 220,
+    overflowY: 'auto',
+  }
+
+  const choiceRowStyle = {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 8,
+    fontSize: 13,
+    lineHeight: '20px',
+    cursor: 'pointer',
+  }
+
+  const choiceTitleStyle = {
+    color: 'var(--dsw-alias-label-primary, inherit)',
+  }
+
+  const choiceIdStyle = {
+    display: 'block',
+    color: 'var(--dsw-alias-label-secondary, #8a8a8e)',
+    fontSize: 12,
+    wordBreak: 'break-all',
+  }
+
+  const badgeStyle = {
+    marginLeft: 8,
+    padding: '0 6px',
+    borderRadius: 8,
+    fontSize: 11,
+    color: 'var(--dsw-alias-state-warn-primary, #f5a524)',
+    border: '1px solid var(--dsw-alias-state-warn-primary, #f5a524)',
+  }
+
   const cancelBtnStyle = {
     padding: '6px 14px',
     borderRadius: 8,
@@ -722,45 +846,77 @@ window.__ModuleLoader__.load({
     cursor: 'pointer',
   }
 
-  /** Fall back to the host list when the client store does not know the title. */
+  /** Map a host session list into the same shape the store snapshot exposes. */
+  function byIdFromHostList(sessions) {
+    const byId = {}
+    for (const session of Array.isArray(sessions) ? sessions : []) {
+      if (!session || typeof session.sessionId !== 'string' || session.sessionId === '') continue
+      byId[session.sessionId] = { title: session.title, running: session.running === true }
+    }
+    return byId
+  }
+
+  /**
+   * Fall back to the host list when the client store does not know the title.
+   * Every match is collected: one is a target, several are a choice, none is a
+   * clear "not found".
+   */
   function lookupOnHost(want, settle) {
     Promise.resolve(fetch(API_LIST))
       .then((response) => response.json())
       .then((data) => {
-        let found = null
-        if (data && data.ok && Array.isArray(data.sessions)) {
-          const wantBase = stripForkSuffix(want)
-          for (const session of data.sessions) {
-            if (!session.title) continue
-            const title = normalizeTitle(session.title)
-            if (title === want
-              || (wantBase && stripForkSuffix(title) === wantBase)
-              || title.indexOf(want) >= 0
-              || want.indexOf(title) >= 0) {
-              found = session
-              break
-            }
-          }
+        if (!data || !data.ok || !Array.isArray(data.sessions)) {
+          settle({ status: 'not-found', sessionId: null, title: want, running: false, candidates: [] })
+          return
         }
-        settle(found
-          ? { sessionId: found.sessionId, title: found.title, running: found.running === true, notFound: false }
-          : { sessionId: null, title: want, running: false, notFound: true })
+        const candidates = pickCandidates(titleCandidates(byIdFromHostList(data.sessions), want))
+        if (candidates.length === 0) {
+          settle({ status: 'not-found', sessionId: null, title: want, running: false, candidates: [] })
+        } else if (candidates.length === 1) {
+          settle({
+            status: 'resolved',
+            sessionId: candidates[0].sessionId,
+            title: candidates[0].title,
+            running: candidates[0].running,
+            candidates: [],
+          })
+        } else {
+          settle({ status: 'ambiguous', sessionId: null, title: want, running: false, candidates })
+        }
       })
       .catch(() => {
-        settle({ sessionId: null, title: want, running: false, notFound: true })
+        settle({ status: 'unreachable', sessionId: null, title: want, running: false, candidates: [] })
       })
+  }
+
+  /** Whether the live store still knows the target (when it has any snapshot at all). */
+  function stillKnown(sessionId) {
+    try {
+      const service = sessionsService()
+      const snapshot = service && service.list && typeof service.list.getSnapshot === 'function'
+        ? service.list.getSnapshot()
+        : null
+      const byId = snapshot && snapshot.byId ? snapshot.byId : null
+      if (!byId) return true
+      if (Object.keys(byId).length === 0) return true
+      return byId[sessionId] !== undefined
+    } catch {
+      return true
+    }
   }
 
   function DeleteSessionDialog(props) {
     const t = (props && props.t) || translate
     useLocaleRevision()
     const [target, setTarget] = useState(null)
+    const [selectedId, setSelectedId] = useState(null)
     const [acknowledged, setAcknowledged] = useState(false)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
 
     const openWith = useCallback((resolved) => {
-      setTarget(resolved)
+      setTarget(resolved || null)
+      setSelectedId(null)
       setAcknowledged(false)
       setError(null)
       setBusy(false)
@@ -770,12 +926,11 @@ window.__ModuleLoader__.load({
       const handler = (event) => {
         const detail = event && event.detail ? event.detail : {}
         const resolved = resolveTargetFromStore(detail)
-        if (resolved) {
+        // 'unknown' means the store has not loaded: the host list decides.
+        if (resolved && resolved.status !== 'unknown') {
           openWith(resolved)
           return
         }
-        // Store miss: ask the host for projection-cache titles, and surface a
-        // not-found dialog if that fails too — a click is never silent.
         const want = normalizeTitle(detail.title)
         if (!want) return
         lookupOnHost(want, openWith)
@@ -791,13 +946,29 @@ window.__ModuleLoader__.load({
     }, [busy])
 
     const confirm = useCallback(() => {
-      if (busy || !acknowledged || !target || !target.sessionId) return
+      if (busy || !acknowledged || !target) return
+      let chosen = null
+      if (target.status === 'ambiguous') {
+        chosen = (target.candidates || []).find((entry) => entry.sessionId === selectedId) || null
+      } else if (target.status === 'resolved') {
+        chosen = target
+      }
+      const targetId = validSessionId(chosen && chosen.sessionId)
+      // The id must be a valid path segment at the moment of the request; a
+      // title-derived target must also still be listed, so a stale dialog cannot
+      // delete a session the user did not mean. An explicitly-passed id comes from
+      // a live entry point and may legitimately be ahead of the list snapshot.
+      const explicit = Boolean(chosen && chosen.explicit)
+      if (!targetId || (!explicit && !stillKnown(targetId))) {
+        setError(t('dialog.staleTarget'))
+        return
+      }
       setBusy(true)
       setError(null)
       fetch(API_DELETE, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: target.sessionId }),
+        body: JSON.stringify({ sessionId: targetId }),
       })
         .then(async (response) => {
           let data = {}
@@ -817,10 +988,11 @@ window.__ModuleLoader__.load({
           } catch {
             beforeSnapshot = null
           }
-          const deletedCurrent = isMainSession(target.sessionId, beforeSnapshot, workspace)
+          const deletedCurrent = isMainSession(targetId, beforeSnapshot, workspace)
+          const partial = data.complete === false
 
           setTarget(null)
-          try { clearClientSessionState(target.sessionId) } catch { /* best-effort */ }
+          try { clearClientSessionState(targetId) } catch { /* best-effort */ }
           if (Array.isArray(data.cascade && data.cascade.deletedChildIds)) {
             for (const childId of data.cascade.deletedChildIds) {
               try { clearClientSessionState(childId) } catch { /* best-effort */ }
@@ -828,7 +1000,8 @@ window.__ModuleLoader__.load({
           }
           try {
             if (menuService && typeof menuService.notify === 'function') {
-              menuService.notify(t('toast.deleted'), true)
+              // A partial cleanup must never look like a clean delete.
+              menuService.notify(partial ? t('toast.partial') : t('toast.deleted'), !partial)
             }
           } catch {
             /* notice is best-effort */
@@ -857,7 +1030,7 @@ window.__ModuleLoader__.load({
               } catch {
                 archivedIds = []
               }
-              const next = pickNextSessionId(target.sessionId, snapshot, archivedIds)
+              const next = pickNextSessionId(targetId, snapshot, archivedIds)
               if (workspace) {
                 if (next && typeof workspace.openSession === 'function') workspace.openSession(next)
                 else if (!next && typeof workspace.startSession === 'function') workspace.startSession()
@@ -872,19 +1045,71 @@ window.__ModuleLoader__.load({
           Promise.resolve(done).then(openNext, openNext)
         })
         .catch((reason) => {
+          // Keep the dialog open so the user sees the failure and can retry.
           setBusy(false)
           setError(reason && reason.message ? reason.message : String(reason))
         })
-    }, [busy, acknowledged, target, t])
+    }, [busy, acknowledged, target, selectedId, t])
 
     if (!target) return null
 
-    const name = target.title || t('dialog.untitled')
-    const description = target.notFound
+    const ambiguous = target.status === 'ambiguous'
+    const candidates = ambiguous ? (target.candidates || []) : []
+    const chosenId = ambiguous ? validSessionId(selectedId) : validSessionId(target.sessionId)
+    const deletable = target.status === 'resolved' || ambiguous
+    const canConfirm = deletable && !busy && acknowledged && Boolean(chosenId)
+
+    const description = target.status === 'not-found'
       ? t('dialog.notFoundDesc')
-      : target.running
-        ? t('dialog.runningDesc')
-        : t('dialog.deleteDesc')
+      : target.status === 'unreachable'
+        ? t('dialog.listUnavailable')
+        : ambiguous
+          ? t('dialog.ambiguousDesc')
+          : target.running
+            ? t('dialog.runningDesc')
+            : t('dialog.deleteDesc')
+
+    const body = []
+    body.push(h('div', { key: 'desc', style: metaStyle },
+      t('dialog.session'), target.title || t('dialog.untitled')))
+    body.push(h('div', { key: 'descText', style: metaStyle }, description))
+
+    if (ambiguous) {
+      body.push(h('div', { key: 'choices', style: choiceListStyle },
+        candidates.map((candidate) => h('label', { key: candidate.sessionId, style: choiceRowStyle },
+          h('input', {
+            type: 'radio',
+            name: 'chameleon-delete-target',
+            value: candidate.sessionId,
+            checked: selectedId === candidate.sessionId,
+            disabled: busy,
+            onChange: () => setSelectedId(candidate.sessionId),
+          }),
+          h('span', { style: choiceTitleStyle },
+            candidate.title || t('dialog.untitled'),
+            candidate.running ? h('span', { style: badgeStyle }, t('dialog.runningBadge')) : null,
+            h('span', { style: choiceIdStyle }, `${t('dialog.sessionId')}${candidate.sessionId}`))))))
+    } else if (target.status === 'resolved' && target.sessionId) {
+      body.push(h('div', { key: 'sessionId', style: metaStyle }, `${t('dialog.sessionId')}${target.sessionId}`))
+    }
+
+    if (deletable && (ambiguous ? candidates.some((candidate) => candidate.running && candidate.sessionId === selectedId) : target.running)) {
+      body.push(h('div', { key: 'warn', style: warnStyle }, t('dialog.runningWarn')))
+    }
+
+    if (deletable) {
+      body.push(h('label', { key: 'ack', style: optStyle },
+        h('input', {
+          type: 'checkbox',
+          checked: acknowledged,
+          disabled: busy,
+          onChange: (event) => setAcknowledged(event.target.checked),
+        }),
+        t('dialog.ack')))
+    }
+
+    if (busy) body.push(h('div', { key: 'busy', style: statusStyle }, t('dialog.deleting')))
+    if (error) body.push(h('div', { key: 'err', style: errStyle, role: 'alert' }, error))
 
     return h(Modal, {
       open: true,
@@ -903,33 +1128,12 @@ window.__ModuleLoader__.load({
         h('button', {
           key: 'confirm',
           type: 'button',
-          disabled: busy || !acknowledged || !target.sessionId,
+          disabled: !canConfirm,
           onClick: confirm,
-          style: { ...dangerBtnStyle, ...(busy || !acknowledged || !target.sessionId ? { opacity: 0.5, cursor: 'default' } : {}) },
+          style: { ...dangerBtnStyle, ...(canConfirm ? {} : { opacity: 0.5, cursor: 'default' }) },
         }, busy ? t('dialog.confirming') : t('dialog.confirm')),
       ],
-    }, [
-      h('div', { key: 'meta', style: metaStyle },
-        t('dialog.session'), name,
-        target.sessionId
-          ? h(React.Fragment, null,
-            h('br'),
-            t('dialog.sessionId'), target.sessionId)
-          : null),
-      target.running
-        ? h('div', { key: 'warn', style: warnStyle }, t('dialog.runningWarn'))
-        : null,
-      h('label', { key: 'ack', style: optStyle },
-        h('input', {
-          type: 'checkbox',
-          checked: acknowledged,
-          disabled: busy,
-          onChange: (event) => setAcknowledged(event.target.checked),
-        }),
-        t('dialog.ack')),
-      busy ? h('div', { key: 'busy', style: statusStyle }, t('dialog.deleting')) : null,
-      error ? h('div', { key: 'err', style: errStyle, role: 'alert' }, error) : null,
-    ])
+    }, body)
   }
     Object.assign(exports, { DeleteSessionDialog: DeleteSessionDialog })
     })
@@ -1110,7 +1314,7 @@ window.__ModuleLoader__.load({
   const { DeleteSessionButton, SidebarDeleteMenuItem, registerSessionContextMenus } = __mods['buttons']
   const { DeleteSessionDialog } = __mods['dialog']
   const { adoptLocale, localeService, translate } = __mods['locale']
-  const { adoptServices, isMainSession, pickNextSessionId, resolveTargetFromStore } = __mods['services']
+  const { adoptServices, isMainSession, pickCandidates, pickNextSessionId, resolveTargetFromStore, titleCandidates, validSessionId } = __mods['services']
   const { scheduleStaleClientStateSweep, clearClientSessionState, sweepStaleClientState } = __mods['storage']
 
   const SLOT = 'conversation.session.header.actions'
@@ -1190,6 +1394,9 @@ window.__ModuleLoader__.load({
     resolveTargetFromStore,
     isMainSession,
     pickNextSessionId,
+    pickCandidates,
+    titleCandidates,
+    validSessionId,
   }
     Object.assign(exports, { apply: apply, inject: inject, __test: __test })
     })
