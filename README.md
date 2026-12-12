@@ -65,11 +65,11 @@
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.1
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.0` →「安装」→ 重启 DSH。
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.1` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
@@ -109,8 +109,8 @@ npm test                    # 生成物校验 + 客户端冒烟 + host 删除链
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| **0.3.0-rc.1** | 支持（v2.3.0 实测：Node 26.13.1；路由、工具、删除链路、停止确认、级联部分报告、客户端弹窗与歧义选择） |
-| 0.2.2-rc.5 | 不支持 v2.3.0：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| **0.3.0-rc.1** | 支持（v2.3.1 实测：Node 26.13.1；路由、工具、删除链路、活会话释放、停止确认、级联部分报告、客户端弹窗与歧义选择） |
+| 0.2.2-rc.5 | 不支持 v2.3.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.1 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.2.0-rc.x | 不支持：同上，用 v1.0.7 |
 | 0.1.x | 不支持：0.2.0 起 ui-primitives 图标命名与侧栏菜单槽位契约都已变更 |
@@ -121,7 +121,7 @@ Node：`^24.22.3 || >=26.13.1`（DSH 0.3 的要求）。zstd 解压 API 在 Node
 
 MIT，完整文本见 [LICENSE](LICENSE)。本仓库源自 [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) 的初始实现，自 v0.4.0 起按 DSH 0.2.x 的接口独立维护；上游与本仓库的版权声明都保留在 LICENSE 中。
 
-**开发协作**：v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、zstd 日志逐帧解码、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并发删除保护、级联部分成功报告、标题歧义保护、回归测试扩展）同样由 **DeepSeek V4.1 Flash** 完成；v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标类别收敛、locale `bind` 兼容、版本声明与文档更新）同样由 **DeepSeek V4.1 Flash** 完成。各版本变更细节见 GitHub Releases。
+**开发协作**：v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、zstd 日志逐帧解码、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并发删除保护、级联部分成功报告、标题歧义保护、回归测试扩展）同样由 **DeepSeek V4.1 Flash** 完成；v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标类别收敛、locale `bind` 兼容、版本声明与文档更新）与 v2.3.1 的活会话释放链加固（按能力探测 detach、去掉未受支持的 fiber teardown、定时任务删除结果校验、冒烟测试扩展）同样由 **DeepSeek V4.1 Flash** 完成。各版本变更细节见 GitHub Releases。
 
 [English version →](README.en.md)
 
