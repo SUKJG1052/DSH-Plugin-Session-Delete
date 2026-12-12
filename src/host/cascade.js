@@ -51,8 +51,22 @@ export async function cleanupSchedules(ctx, sessionId) {
     if (!named.some((value) => variants.includes(value))) continue
     report.found += 1
     try {
-      await schedule.edit({ id: task.id, action: 'delete' })
-      report.deleted += 1
+      const result = await schedule.edit({ id: task.id, action: 'delete' })
+      // 0.3 answers a non-mutating miss with `{ code: 'schedule_not_found' }`
+      // instead of throwing, and a successful removal with `{ deleted: true }`.
+      // Neither is assumed: an answer that confirms nothing is reported as a
+      // failure, so "attempted" never counts as "deleted".
+      if (result === undefined || result === null || (typeof result === 'object' && result.deleted === true)) {
+        report.deleted += 1
+      } else if (typeof result === 'object' && result.code === 'schedule_not_found') {
+        report.skipped.push({ id: task.id, reason: 'not-found' })
+      } else {
+        report.failed.push({
+          id: task.id,
+          stage: 'delete',
+          error: typeof result === 'object' && typeof result.code === 'string' ? result.code : 'delete-unconfirmed',
+        })
+      }
     } catch (error) {
       report.failed.push({ id: task.id, stage: 'delete', error: errorCode(error) })
     }

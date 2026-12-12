@@ -123,11 +123,15 @@ function createHarness(options = {}) {
     interrupted: [],
     scheduleTasks: [],
     scheduleFails: new Set(),
+    scheduleMissing: new Set(),
     deletedTasks: [],
     scheduleAvailable: options.scheduleAvailable !== false,
     subagentsAvailable: options.subagentsAvailable !== false,
     sessions: new Map(),
     sessionsAvailable: options.sessionsAvailable !== false,
+    // How the live store exposes its detach capability: the service method
+    // (0.2-era), the entry closure (0.3's real shape), or nothing at all.
+    detachMode: options.detachMode || 'service',
     flushes: 0,
   }
 
@@ -170,6 +174,12 @@ function createHarness(options = {}) {
     unarchiveSession: (id) => { state.archived.delete(id); return Promise.resolve() },
   }
 
+  const detachEntry = (entry) => {
+    for (const [key, value] of state.sessions) {
+      if (value === entry) state.sessions.delete(key)
+    }
+  }
+
   const sessions = {
     get: (id) => {
       const entry = state.sessions.get(id)
@@ -177,15 +187,16 @@ function createHarness(options = {}) {
     },
     flush: async () => { state.flushes += 1; return true },
     store: {
-      get: (id) => state.sessions.get(id),
+      get: (id) => {
+        const entry = state.sessions.get(id)
+        if (!entry) return undefined
+        if (state.detachMode === 'entry') return { ...entry, detach: () => detachEntry(entry) }
+        return entry
+      },
       delete: (id) => { state.sessions.delete(id) },
     },
-    detachEntered: (entry) => {
-      for (const [key, value] of state.sessions) {
-        if (value === entry) state.sessions.delete(key)
-      }
-    },
   }
+  if (state.detachMode === 'service') sessions.detachEntered = detachEntry
 
   const agents = { get: (id) => state.agents.get(id) }
 
@@ -215,7 +226,9 @@ function createHarness(options = {}) {
     edit: async ({ id, action }) => {
       if (action !== 'delete') return
       if (state.scheduleFails.has(id)) throw new Error('schedule edit refused')
+      if (state.scheduleMissing.has(id)) return { id, code: 'schedule_not_found' }
       state.deletedTasks.push(id)
+      return { id, deleted: true }
     },
   }
 
@@ -244,8 +257,8 @@ function createHarness(options = {}) {
 }
 
 /** An agent stub with a controllable settle/dispose behavior. */
-function makeAgent({ idle = 'resolve', dispose = 'resolve' } = {}) {
-  return {
+function makeAgent({ idle = 'resolve', scope = null } = {}) {
+  const agent = {
     canceled: false,
     cancel() { this.canceled = true },
     whenIdle() {
@@ -253,16 +266,19 @@ function makeAgent({ idle = 'resolve', dispose = 'resolve' } = {}) {
       if (idle === 'reject') return Promise.reject(new Error('idle rejected'))
       return Promise.resolve()
     },
-    ctx: {
-      fiber: {
-        dispose() {
-          if (dispose === 'timeout') return new Promise(() => {})
-          if (dispose === 'reject') return Promise.reject(new Error('dispose rejected'))
-          return Promise.resolve()
-        },
-      },
-    },
   }
+  // `scope` models an owner that still exposes a runtime scope; 0.3's Agent
+  // surface exposes none, which is the default here.
+  if (scope !== null) {
+    agent.scope = {
+      dispose() {
+        if (scope === 'timeout') return new Promise(() => {})
+        if (scope === 'reject') return Promise.reject(new Error('dispose rejected'))
+        return Promise.resolve()
+      },
+    }
+  }
+  return agent
 }
 
 const expectReject = async (promise) => {
@@ -458,7 +474,7 @@ console.log('host delete chain')
   const dir = writeSession(home, TARGET)
   const harness = createHarness({ projRows: [[TARGET, {}]], pinned: [TARGET] })
   const { ctx, state } = harness
-  const agent = makeAgent({ idle: 'resolve', dispose: 'timeout' })
+  const agent = makeAgent({ idle: 'resolve', scope: 'timeout' })
   state.agents.set(TARGET, agent)
 
   const error = await expectReject(deleteSessionCore(ctx, TARGET, { stopTimeoutMs: 200, disposeTimeoutMs: 60 }))
@@ -524,8 +540,10 @@ console.log('host delete chain')
   state.scheduleTasks = [
     { id: 'task-a', target: { kind: 'session', sessionId: TARGET } },
     { id: 'task-b', target: { kind: 'session', sessionId: TARGET } },
+    { id: 'task-gone', target: { kind: 'session', sessionId: TARGET } },
   ]
   state.scheduleFails = new Set(['task-b'])
+  state.scheduleMissing = new Set(['task-gone'])
 
   const result = await deleteSessionCore(ctx, TARGET)
   check('parent is still deleted', result.ok === true && !existsSync(targetDir))
@@ -536,6 +554,10 @@ console.log('host delete chain')
   check('one child was deleted', result.cascade.childSessions === 1 && !existsSync(childDir), JSON.stringify(result.cascade))
   check('failedChildIds names the failed child', result.cascade.failedChildIds.includes('../evil'), JSON.stringify(result.cascade.failedChildIds))
   check('the healthy task was deleted', state.deletedTasks.includes('task-a') && !state.deletedTasks.includes('task-b'))
+  check('a vanished task is skipped, not counted as deleted',
+    result.cascade.schedules.skipped.some((entry) => entry.id === 'task-gone' && entry.reason === 'not-found')
+      && !state.deletedTasks.includes('task-gone'),
+    JSON.stringify(result.cascade.schedules))
 }
 
 // =============================================================================
@@ -594,6 +616,49 @@ console.log('host delete chain')
   check('sweep is not called incomplete', swept.incomplete === false, JSON.stringify(swept.reason))
   check('sweep keeps the projection row', state.projRows.has('ghost-proj'))
   check('sweep keeps the ghost pin', state.pinned.has('ghost-pin'))
+}
+
+// =============================================================================
+// 11. DSH 0.3 shape: no agent scope, the store entry carries the detach.
+// =============================================================================
+{
+  console.log('\n11) 0.3 store detach without an agent scope')
+  const home = newHome('entry-detach')
+  const TARGET = '66666666-1111-2222-3333-444444444444'
+  const dir = writeSession(home, TARGET)
+  const harness = createHarness({ projRows: [[TARGET, {}]], pinned: [TARGET], detachMode: 'entry' })
+  const { ctx, state } = harness
+  // 0.3's Agent surface exposes cancel/whenIdle only; no `scope`, no fiber.
+  state.agents.set(TARGET, makeAgent({ idle: 'resolve' }))
+  state.sessions.set(TARGET, { session: { id: TARGET } })
+
+  const result = await deleteSessionCore(ctx, TARGET)
+  check('deletes without an agent scope', result.ok === true && result.complete === true, JSON.stringify(result.failures))
+  check('reports the scope as not exposed', result.agent.matched === true && result.agent.scope === 'not-exposed', JSON.stringify(result.agent))
+  check('detaches through the entry closure', result.detached === true && !state.sessions.has(TARGET), JSON.stringify(result.session))
+  check('confirms the writer lease is released', result.session.lease === 'released', JSON.stringify(result.session))
+  check('removes the log', !existsSync(dir))
+}
+
+// =============================================================================
+// 12. A live session that cannot be detached aborts before any deletion.
+// =============================================================================
+{
+  console.log('\n12) missing detach capability aborts the delete')
+  const home = newHome('no-detach')
+  const TARGET = '77777777-1111-2222-3333-444444444444'
+  const dir = writeSession(home, TARGET)
+  const harness = createHarness({ projRows: [[TARGET, {}]], pinned: [TARGET], detachMode: 'none' })
+  const { ctx, state } = harness
+  state.sessions.set(TARGET, { session: { id: TARGET } })
+
+  const error = await expectReject(deleteSessionCore(ctx, TARGET))
+  check('answers 409 / detach-unsupported', error?.status === 409 && error?.code === 'detach-unsupported', `status=${error?.status} code=${error?.code}`)
+  check('says nothing was deleted', /nothing was deleted/.test(error?.message || ''), error?.message)
+  check('keeps the log directory', existsSync(dir))
+  check('keeps the projection row', state.projRows.has(TARGET))
+  check('keeps the pin', state.pinned.has(TARGET))
+  check('keeps the live session registered', state.sessions.has(TARGET))
 }
 
 console.log(failures === 0 ? '\nsmoke-host: all checks passed' : `\nsmoke-host: ${failures} check(s) failed`)

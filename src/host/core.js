@@ -117,17 +117,20 @@ function stopSessionJobs(ctx, sessionId) {
   return report
 }
 
-/** The first scope disposer the agent exposes, if any (owner capabilities vary). */
+/**
+ * The runtime-scope disposer an agent exposes, when its owner provides one.
+ *
+ * DSH 0.3's `Agent` surface exposes no scope: the supported teardown is the
+ * creator-owned `AgentHandle.dispose()`, which a third party never holds. "No
+ * disposer" is therefore a normal answer, not a failure — the release check that
+ * follows (the session left the store) is what proves the writer is gone. The
+ * agent's Cordis fiber is deliberately NOT used as a fallback: disposing it is
+ * not an agent teardown, so it would let the report claim a stop nobody verified.
+ */
 function pickScopeDisposer(agent) {
   try {
     const scope = agent.scope
     if (scope && typeof scope.dispose === 'function') return { kind: 'scope', run: () => scope.dispose() }
-  } catch {
-    /* property getter rejected */
-  }
-  try {
-    const fiber = agent.ctx && agent.ctx.fiber
-    if (fiber && typeof fiber.dispose === 'function') return { kind: 'fiber', run: () => fiber.dispose() }
   } catch {
     /* property getter rejected */
   }
@@ -243,29 +246,52 @@ async function flushSessionIfLive(ctx, sessionId) {
 /**
  * Remove the session from the in-memory store so host lists stop returning it and
  * `session/disposed` fires (closing any open persistence write handle & lease).
+ *
+ * The store entry carries the only detach capability: `entry.detach()` is the
+ * `enter()` closure that removes the entry AND emits the paired disposal. A raw
+ * `store.delete()` is never used as a fallback — it would drop the entry without
+ * the event, leaving the write handle open so a later flush recreates the log.
+ * When a live session cannot be detached at all, the delete aborts here, before
+ * any byte is removed.
  */
 function detachLiveSession(ctx, sessionId) {
   const sessions = ctx.get('sessions')
   if (!sessions) return false
+  const store = sessions.store
+  if (!store || typeof store.get !== 'function') return false
+  const detachEntered = typeof sessions.detachEntered === 'function' ? (entry) => sessions.detachEntered(entry) : null
   let detached = false
-  try {
-    const store = sessions.store
-    for (const variant of sessionIdVariants(sessionId)) {
-      const entry = store && typeof store.get === 'function' ? store.get(variant) : undefined
-      if (entry === undefined) continue
-      if (typeof sessions.detachEntered === 'function') {
-        sessions.detachEntered(entry)
+  for (const variant of sessionIdVariants(sessionId)) {
+    let entry
+    try { entry = store.get(variant) } catch { entry = undefined }
+    if (entry === undefined) continue
+    let failure = null
+    if (typeof entry.detach === 'function') {
+      try {
+        entry.detach()
         detached = true
-      } else if (store && typeof store.delete === 'function') {
-        store.delete(variant)
-        if (sessions.attachments && entry.session && typeof sessions.attachments.delete === 'function') {
-          sessions.attachments.delete(entry.session)
-        }
-        detached = true
+        continue
+      } catch (error) {
+        failure = errorCode(error)
       }
     }
-  } catch {
-    /* the post-check below reports the real outcome */
+    if (detachEntered) {
+      try {
+        detachEntered(entry)
+        detached = true
+        continue
+      } catch (error) {
+        failure = errorCode(error)
+      }
+    }
+    throw new DeleteError(
+      failure === null
+        ? `session ${sessionId} is live but this DSH store exposes no detach capability; nothing was deleted`
+        : `session ${sessionId} could not be detached from the live store (${failure}); nothing was deleted`,
+      409,
+      'detach-unsupported',
+      { stage: 'release', session: { present: true, detached: false, lease: 'unconfirmed' }, error: failure },
+    )
   }
   return detached
 }
