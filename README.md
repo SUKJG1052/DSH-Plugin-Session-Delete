@@ -65,30 +65,23 @@ npm run check:client        # 只检查生成物是否最新（改了源码没�
 npm test                    # 生成物校验 + 客户端冒烟 + host 删除链路冒烟 + 入口（路由/工具）冒烟
 ```
 
-- `src/index.js`：路由与工具注册。两个 HTTP 路由走 `connection.fetch`（`/api/chameleon.session.list`、`/api/chameleon.session.delete`），由 DSH 0.3 统一做 Host/Origin 围栏与 cookie/token 鉴权；删除失败时返回 `{ ok:false, error, code, details }`。
-- `src/host/`：`util`（路径与 id 安全、目录读取的「空 / 未知」区分、带超时的等待）、`logs`（日志解压、可判定完整性的扫描、目录删除）、`attachments`（内容寻址附件 GC，支持 dry run）、`spill`（工具输出临时文件）、`state`（投影缓存 + 工作区记账 + 空目录探测）、`cascade`（子代理与定时任务的结构化报告）、`core`（删除链路、会话列表、残留清扫、并发删除保护）。
-- `src/client/*.js`：ESM 源文件（`api` 常量、`icons`、`locale`、`storage` 本地状态清理、`services` 服务句柄与标题候选解析、`dialog`、`buttons`、`entry`）。DSH 把插件的客户端一半当作**一个** classic script 加载（`window.__ModuleLoader__.load({ id, factory })`，`require` 取 `react` / `@deepseek-ai/dsh-client-ui-primitives`），所以构建脚本把它们内联进单文件。
-- `scripts/smoke-client.mjs`：用桩 loader + 迷你 React 跑完整弹窗流程（未勾选不能删 → 勾选 → POST → 刷新列表 → 清 localStorage），并覆盖标题歧义（多候选必须选择、发送的是所选 id）、删除失败保留弹窗、找不到 / 列表不可用状态、本地状态清理的边界。
-- `scripts/smoke-host.mjs`：在仓库内临时 DSH home 上跑真实删除链路，10 组场景覆盖：完整扫描 + 级联 + 附件 GC；dry run 零写入、apply 只删证实的孤儿；扫描不完整时不删任何东西；Agent 空闲超时与 scope 超时中止删除；日志删不掉时保留工作区记账且重试成功；级联部分失败 / 重复项逐项报告；schedule 服务缺失；并发删除被拒；空会话根目录只报告跳过。
-- `scripts/smoke-entry.mjs`：用一个本地桩顶替宿主的 `@deepseek-ai/dsh-tools`，验证两条 HTTP 路由与两个模型的注册、`200/400/404/409/413` 与 `{ code, details }` 错误体、删除成功/部分成功的工具文案、以及启动探测只读且可释放。
-
 ## 兼容性
 
 | DSH 版本 | 状态 |
 | --- | --- |
 | **0.3.0-rc.1** | 支持（v2.3.1 实测：Node 26.13.1；路由、工具、删除链路、活会话释放、停止确认、级联部分报告、客户端弹窗与歧义选择） |
 | 0.2.2-rc.5 | 不支持 v2.3.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
-| 0.2.1 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
-| 0.2.0-rc.x | 不支持：同上，用 v1.0.7 |
+| 0.2.0 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.1.x | 不支持：0.2.0 起 ui-primitives 图标命名与侧栏菜单槽位契约都已变更 |
-
-Node：`^24.22.3 || >=26.13.1`（与 DSH 0.3 一致）。低于这个范围的运行时缺少日志解压能力：插件照旧删除日志与记账，只是**自动跳过附件 GC**（不会误删）。
 
 ## 许可证与致谢
 
 MIT，完整文本见 [LICENSE](LICENSE)。本仓库源自 [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) 的初始实现，自 v0.4.0 起按 DSH 0.2.x 的接口独立维护；上游与本仓库的版权声明都保留在 LICENSE 中。
 
-**开发协作**：v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、日志解码与完整性扫描、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并发删除保护、级联部分成功报告、标题歧义保护、回归测试扩展）同样由 **DeepSeek V4.1 Flash** 完成；v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标类别收敛、locale `bind` 兼容、版本声明与文档更新）与 v2.3.1 的活会话释放链加固（按能力探测 detach、去掉未受支持的 fiber teardown、定时任务删除结果校验、冒烟测试扩展）同样由 **DeepSeek V4.1 Flash** 完成。各版本变更细节见 GitHub Releases。
+**开发协作**：
+v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、日志解码与完整性扫描、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；
+v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并发删除保护、级联部分成功报告、标题歧义保护、回归测试扩展）同样由 **DeepSeek V4.1 Flash** 完成；
+v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标类别收敛、locale `bind` 兼容、版本声明与文档更新）与 v2.3.1 的活会话释放链加固（按能力探测 detach、去掉未受支持的 fiber teardown、定时任务删除结果校验、冒烟测试扩展）同样由 **DeepSeek V4.1 Flash** 完成。各版本变更细节见 GitHub Releases。
 
 [English version →](README.en.md)
 
