@@ -20,6 +20,34 @@ let uiWorkspace = null
 let workspaces = null
 let contextMenus = null
 
+/**
+ * Read one optional service without assuming the current context declared it.
+ *
+ * In DSH 0.3 a provided service is a plain `ctx.provide()` entry, so a bare
+ * `ctx.<name>` property read throws `cannot get property "<name>" without
+ * inject` unless that name is in this plugin's `inject` declaration. `ctx.get()`
+ * is the documented inject-free reader; the property read stays only as a
+ * guarded fallback for older shells.
+ */
+export function serviceValue(ctx, name) {
+  if (!ctx) return null
+  try {
+    if (typeof ctx.get === 'function') {
+      const value = ctx.get(name)
+      if (value !== undefined && value !== null) return value
+    }
+  } catch {
+    /* fall through to the guarded property read */
+  }
+  try {
+    const value = ctx[name]
+    if (value !== undefined && value !== null) return value
+  } catch {
+    /* 0.3 rejects a service property read without a matching inject */
+  }
+  return null
+}
+
 export function sessionsService() {
   return sessions
 }
@@ -38,28 +66,28 @@ export function contextMenusService() {
 
 /** Adopt optional services now when present, and again whenever they appear. */
 export function adoptServices(ctx) {
-  sessions = ctx.get('sessions') || null
+  sessions = serviceValue(ctx, 'sessions')
   if (!sessions) {
     ctx.inject(['sessions'], (scope) => {
-      sessions = scope.sessions
+      sessions = serviceValue(scope, 'sessions')
     })
   }
-  uiWorkspace = ctx.get('uiWorkspace') || null
+  uiWorkspace = serviceValue(ctx, 'uiWorkspace')
   if (!uiWorkspace) {
     ctx.inject(['uiWorkspace'], (scope) => {
-      uiWorkspace = scope.uiWorkspace
+      uiWorkspace = serviceValue(scope, 'uiWorkspace')
     })
   }
-  workspaces = ctx.get('workspaces') || null
+  workspaces = serviceValue(ctx, 'workspaces')
   if (!workspaces) {
     ctx.inject(['workspaces'], (scope) => {
-      workspaces = scope.workspaces
+      workspaces = serviceValue(scope, 'workspaces')
     })
   }
-  contextMenus = ctx.get('contextMenus') || null
+  contextMenus = serviceValue(ctx, 'contextMenus')
   if (!contextMenus) {
     ctx.inject(['contextMenus'], (scope) => {
-      contextMenus = scope.contextMenus
+      contextMenus = serviceValue(scope, 'contextMenus')
     })
   }
 }

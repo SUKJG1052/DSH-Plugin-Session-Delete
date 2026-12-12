@@ -282,6 +282,59 @@ const ctx = {
   },
 }
 
+// --- a strict Cordis context ------------------------------------------------
+// DSH 0.3 registers a provided service as a plain `ctx.provide()` entry, so
+// reading `ctx.<name>` without declaring it in `inject` throws
+// `cannot get property "<name>" without inject`. This proxy reproduces that:
+// the bundle must reach every optional service through `ctx.get()`.
+const menuRegistrations = []
+const strictServices = {
+  ...services,
+  contextMenus: {
+    register(contribution) {
+      menuRegistrations.push(contribution)
+      return () => {}
+    },
+    notify() {},
+  },
+}
+const strictTarget = {
+  get: (name) => strictServices[name],
+  inject(names, callback) {
+    const scope = {}
+    let ready = true
+    for (const name of names) {
+      if (!strictServices[name]) ready = false
+      scope[name] = strictServices[name]
+    }
+    if (ready) callback(scope)
+  },
+  effect: (fn) => fn(),
+  slots: {
+    inject: (name, callback) => callback(),
+    register: (descriptor) => descriptor,
+  },
+}
+const strictCtx = new Proxy(strictTarget, {
+  get(target, prop) {
+    if (typeof prop !== 'string') return Reflect.get(target, prop)
+    if (Reflect.has(target, prop)) return Reflect.get(target, prop)
+    throw new Error(`cannot get property "${prop}" without inject`)
+  },
+})
+let strictError = null
+try {
+  exported.apply(strictCtx)
+} catch (error) {
+  strictError = error
+}
+check('apply survives a strict context', strictError === null, String(strictError && strictError.message))
+check('registers both context-menu targets',
+  menuRegistrations.length === 2
+    && menuRegistrations.some((entry) => entry.target === 'session')
+    && menuRegistrations.some((entry) => entry.target === 'sessionHeader'),
+  JSON.stringify(menuRegistrations.map((entry) => entry.target)))
+
 exported.apply(ctx)
 const ids = registered.map((entry) => `${entry.descriptor.name}#${entry.descriptor.id}@${entry.descriptor.order}`)
 console.log(`  registered: ${ids.join(', ')}`)

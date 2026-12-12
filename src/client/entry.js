@@ -16,6 +16,7 @@ import {
   pickCandidates,
   pickNextSessionId,
   resolveTargetFromStore,
+  serviceValue,
   titleCandidates,
   validSessionId,
 } from './services.js'
@@ -33,10 +34,10 @@ const NS = 'session-delete'
 export function apply(ctx) {
   adoptServices(ctx)
 
-  adoptLocale(ctx.get('locale'), ctx)
+  adoptLocale(serviceValue(ctx, 'locale'), ctx)
   if (!localeService()) {
     ctx.inject(['locale'], (scope) => {
-      adoptLocale(scope.locale, ctx)
+      adoptLocale(serviceValue(scope, 'locale'), ctx)
     })
   }
 
@@ -60,7 +61,7 @@ export function apply(ctx) {
     ...seats(),
   }, DeleteSessionDialog))
 
-  const contextMenus = ctx.get('contextMenus')
+  const contextMenus = serviceValue(ctx, 'contextMenus')
   if (contextMenus && typeof contextMenus.register === 'function') {
     registerSessionContextMenus(ctx, ctx.slots, t)
   } else {
@@ -72,7 +73,7 @@ export function apply(ctx) {
       registerSessionContextMenus(scope, ctx.slots, t)
     })
     ctx.slots.inject(SIDEBAR_MENU_SLOT, () => {
-      if (modernMounted || ctx.get('contextMenus')) return () => {}
+      if (modernMounted || serviceValue(ctx, 'contextMenus')) return () => {}
       return ctx.slots.register({
         name: SIDEBAR_MENU_SLOT,
         id: SIDEBAR_MENU_ID,

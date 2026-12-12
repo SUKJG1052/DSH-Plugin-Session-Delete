@@ -521,6 +521,34 @@ window.__ModuleLoader__.load({
   let workspaces = null
   let contextMenus = null
 
+  /**
+   * Read one optional service without assuming the current context declared it.
+   *
+   * In DSH 0.3 a provided service is a plain `ctx.provide()` entry, so a bare
+   * `ctx.<name>` property read throws `cannot get property "<name>" without
+   * inject` unless that name is in this plugin's `inject` declaration. `ctx.get()`
+   * is the documented inject-free reader; the property read stays only as a
+   * guarded fallback for older shells.
+   */
+  function serviceValue(ctx, name) {
+    if (!ctx) return null
+    try {
+      if (typeof ctx.get === 'function') {
+        const value = ctx.get(name)
+        if (value !== undefined && value !== null) return value
+      }
+    } catch {
+      /* fall through to the guarded property read */
+    }
+    try {
+      const value = ctx[name]
+      if (value !== undefined && value !== null) return value
+    } catch {
+      /* 0.3 rejects a service property read without a matching inject */
+    }
+    return null
+  }
+
   function sessionsService() {
     return sessions
   }
@@ -539,28 +567,28 @@ window.__ModuleLoader__.load({
 
   /** Adopt optional services now when present, and again whenever they appear. */
   function adoptServices(ctx) {
-    sessions = ctx.get('sessions') || null
+    sessions = serviceValue(ctx, 'sessions')
     if (!sessions) {
       ctx.inject(['sessions'], (scope) => {
-        sessions = scope.sessions
+        sessions = serviceValue(scope, 'sessions')
       })
     }
-    uiWorkspace = ctx.get('uiWorkspace') || null
+    uiWorkspace = serviceValue(ctx, 'uiWorkspace')
     if (!uiWorkspace) {
       ctx.inject(['uiWorkspace'], (scope) => {
-        uiWorkspace = scope.uiWorkspace
+        uiWorkspace = serviceValue(scope, 'uiWorkspace')
       })
     }
-    workspaces = ctx.get('workspaces') || null
+    workspaces = serviceValue(ctx, 'workspaces')
     if (!workspaces) {
       ctx.inject(['workspaces'], (scope) => {
-        workspaces = scope.workspaces
+        workspaces = serviceValue(scope, 'workspaces')
       })
     }
-    contextMenus = ctx.get('contextMenus') || null
+    contextMenus = serviceValue(ctx, 'contextMenus')
     if (!contextMenus) {
       ctx.inject(['contextMenus'], (scope) => {
-        contextMenus = scope.contextMenus
+        contextMenus = serviceValue(scope, 'contextMenus')
       })
     }
   }
@@ -752,7 +780,7 @@ window.__ModuleLoader__.load({
     }
     return { status: 'ambiguous', explicit: false, sessionId: null, title: want, running: false, candidates }
   }
-    Object.assign(exports, { sessionsService: sessionsService, uiWorkspaceService: uiWorkspaceService, workspacesService: workspacesService, contextMenusService: contextMenusService, adoptServices: adoptServices, normalizeTitle: normalizeTitle, stripForkSuffix: stripForkSuffix, validSessionId: validSessionId, titleCandidates: titleCandidates, pickCandidates: pickCandidates, isMainSession: isMainSession, pickNextSessionId: pickNextSessionId, resolveTargetFromStore: resolveTargetFromStore })
+    Object.assign(exports, { serviceValue: serviceValue, sessionsService: sessionsService, uiWorkspaceService: uiWorkspaceService, workspacesService: workspacesService, contextMenusService: contextMenusService, adoptServices: adoptServices, normalizeTitle: normalizeTitle, stripForkSuffix: stripForkSuffix, validSessionId: validSessionId, titleCandidates: titleCandidates, pickCandidates: pickCandidates, isMainSession: isMainSession, pickNextSessionId: pickNextSessionId, resolveTargetFromStore: resolveTargetFromStore })
     })
 
     // ---- src/client/dialog.js ------------------------------------------------------
@@ -1200,7 +1228,7 @@ window.__ModuleLoader__.load({
   const { EVENT } = __mods['api']
   const { ContextMenuTrashIcon, TrashIcon } = __mods['icons']
   const { translate, useLocaleRevision } = __mods['locale']
-  const { sessionsService } = __mods['services']
+  const { serviceValue, sessionsService } = __mods['services']
 
   const { createElement: h, useCallback } = React
 
@@ -1288,7 +1316,9 @@ window.__ModuleLoader__.load({
 
   /** Register structured `session` and `sessionHeader` context-menu actions. */
   function registerSessionContextMenus(scope, slots, t) {
-    const menus = scope.contextMenus
+    // `scope` is the plugin context here, not one of the inject callbacks: read the
+    // service through `ctx.get()` so 0.3 does not reject an undeclared property.
+    const menus = serviceValue(scope, 'contextMenus')
     if (!menus || typeof menus.register !== 'function') return
 
     if (slots && typeof slots.inject === 'function') {
@@ -1356,7 +1386,7 @@ window.__ModuleLoader__.load({
   const { DeleteSessionButton, SidebarDeleteMenuItem, registerSessionContextMenus } = __mods['buttons']
   const { DeleteSessionDialog } = __mods['dialog']
   const { adoptLocale, localeService, translate } = __mods['locale']
-  const { adoptServices, isMainSession, pickCandidates, pickNextSessionId, resolveTargetFromStore, titleCandidates, validSessionId } = __mods['services']
+  const { adoptServices, isMainSession, pickCandidates, pickNextSessionId, resolveTargetFromStore, serviceValue, titleCandidates, validSessionId } = __mods['services']
   const { scheduleStaleClientStateSweep, clearClientSessionState, sweepStaleClientState } = __mods['storage']
 
   const SLOT = 'conversation.session.header.actions'
@@ -1371,10 +1401,10 @@ window.__ModuleLoader__.load({
   function apply(ctx) {
     adoptServices(ctx)
 
-    adoptLocale(ctx.get('locale'), ctx)
+    adoptLocale(serviceValue(ctx, 'locale'), ctx)
     if (!localeService()) {
       ctx.inject(['locale'], (scope) => {
-        adoptLocale(scope.locale, ctx)
+        adoptLocale(serviceValue(scope, 'locale'), ctx)
       })
     }
 
@@ -1398,7 +1428,7 @@ window.__ModuleLoader__.load({
       ...seats(),
     }, DeleteSessionDialog))
 
-    const contextMenus = ctx.get('contextMenus')
+    const contextMenus = serviceValue(ctx, 'contextMenus')
     if (contextMenus && typeof contextMenus.register === 'function') {
       registerSessionContextMenus(ctx, ctx.slots, t)
     } else {
@@ -1410,7 +1440,7 @@ window.__ModuleLoader__.load({
         registerSessionContextMenus(scope, ctx.slots, t)
       })
       ctx.slots.inject(SIDEBAR_MENU_SLOT, () => {
-        if (modernMounted || ctx.get('contextMenus')) return () => {}
+        if (modernMounted || serviceValue(ctx, 'contextMenus')) return () => {}
         return ctx.slots.register({
           name: SIDEBAR_MENU_SLOT,
           id: SIDEBAR_MENU_ID,

@@ -21,7 +21,7 @@ import { MenuItemButton } from '@deepseek-ai/dsh-client-ui-primitives'
 import { EVENT } from './api.js'
 import { ContextMenuTrashIcon, TrashIcon } from './icons.js'
 import { translate, useLocaleRevision } from './locale.js'
-import { sessionsService } from './services.js'
+import { serviceValue, sessionsService } from './services.js'
 
 const { createElement: h, useCallback } = React
 
@@ -109,7 +109,9 @@ const CONTEXT_MENU_ICON_KEY = 'chameleon.session-delete'
 
 /** Register structured `session` and `sessionHeader` context-menu actions. */
 export function registerSessionContextMenus(scope, slots, t) {
-  const menus = scope.contextMenus
+  // `scope` is the plugin context here, not one of the inject callbacks: read the
+  // service through `ctx.get()` so 0.3 does not reject an undeclared property.
+  const menus = serviceValue(scope, 'contextMenus')
   if (!menus || typeof menus.register !== 'function') return
 
   if (slots && typeof slots.inject === 'function') {
