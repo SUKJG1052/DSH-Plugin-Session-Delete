@@ -159,6 +159,9 @@ window.__ModuleLoader__.load({
 
   /** Module-level handle to the client LocaleRuntime; refreshed by a deferred inject. */
   let service = null
+  /** Translator bound to our namespace, rebuilt when the service instance changes. */
+  let bound = null
+  let boundFor = null
 
   function localeService() {
     return service
@@ -168,6 +171,8 @@ window.__ModuleLoader__.load({
   function adoptLocale(locale, ctx) {
     if (!locale) return
     service = locale
+    bound = null
+    boundFor = null
     try {
       if (typeof locale.register === 'function') {
         ctx.effect(() => locale.register(NS, { zh, en }))
@@ -186,8 +191,40 @@ window.__ModuleLoader__.load({
     return 'zh'
   }
 
-  /** Resolve one key: locale service (ns → ns.zh → common → key) → built-in dict. */
-  function translate(key) {
+  /**
+   * The namespace-bound translator (`locale.bind(ns)`), which is the current
+   * LocaleRuntime shape. Older runtimes expose `translate(ns, key)` instead; both
+   * are tried so neither a late service nor an older shell breaks the copy.
+   */
+  function boundTranslator() {
+    if (!service) return null
+    if (bound !== null && boundFor === service) return bound
+    try {
+      if (typeof service.bind === 'function') {
+        const translator = service.bind(NS)
+        if (typeof translator === 'function') {
+          bound = translator
+          boundFor = service
+          return bound
+        }
+      }
+    } catch {
+      /* fall back to the two-argument form below */
+    }
+    return null
+  }
+
+  /** Resolve one key: bound translator → `translate(ns, key)` → built-in dict → key. */
+  function translate(key, params) {
+    const translator = boundTranslator()
+    if (translator) {
+      try {
+        const text = translator(key, params)
+        if (typeof text === 'string' && text !== key) return text
+      } catch {
+        /* fall through to the fallback chain */
+      }
+    }
     if (service && typeof service.translate === 'function') {
       const text = service.translate(NS, key)
       if (typeof text === 'string' && text !== key) return text
@@ -1152,6 +1189,8 @@ window.__ModuleLoader__.load({
    *                            header breadcrumb right-click, order 700 after Archive)
    *                            and `sessionHeader` (header "…" menu, order 700),
    *                            plus `contextMenu.icon` (`chameleon.session-delete`).
+   *                            DSH 0.3 still declares `sessionHeader` in
+   *                            ui-conversation, so both targets keep working.
    *   SidebarDeleteMenuItem  — legacy `sidebar.workspaces.session.menu.item` fallback
    *                            when `ctx.contextMenus` is unavailable (older or
    *                            minimal compositions).
@@ -1280,6 +1319,9 @@ window.__ModuleLoader__.load({
       }],
     }), 'session-delete: session context menu')
 
+    // The header "…" menu is its own target family (`sessionHeader`), declared by
+    // `@deepseek-ai/dsh-client-ui-conversation` in 0.3; the sidebar row and the
+    // title breadcrumb share the `session` family registered above.
     scope.effect(() => menus.register({
       id: 'chameleon.sessionHeader.delete',
       target: 'sessionHeader',
@@ -1336,15 +1378,11 @@ window.__ModuleLoader__.load({
       })
     }
 
+    // 0.3 still supports the `locale` seat on a slot registration: it hands every
+    // component a live `t`. Without the service the seat is omitted and components
+    // fall back to the dictionaries in locale.js.
     const seats = () => (localeService() ? { locale: NS } : {})
-    const t = (key) => {
-      const loc = localeService()
-      if (loc && typeof loc.translate === 'function') {
-        const value = loc.translate(NS, key)
-        if (typeof value === 'string' && value !== key) return value
-      }
-      return translate(key)
-    }
+    const t = (key) => translate(key)
 
     ctx.slots.inject(SLOT, () => ctx.slots.register({
       name: SLOT,

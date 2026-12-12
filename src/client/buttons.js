@@ -10,6 +10,8 @@
  *                            header breadcrumb right-click, order 700 after Archive)
  *                            and `sessionHeader` (header "…" menu, order 700),
  *                            plus `contextMenu.icon` (`chameleon.session-delete`).
+ *                            DSH 0.3 still declares `sessionHeader` in
+ *                            ui-conversation, so both targets keep working.
  *   SidebarDeleteMenuItem  — legacy `sidebar.workspaces.session.menu.item` fallback
  *                            when `ctx.contextMenus` is unavailable (older or
  *                            minimal compositions).
@@ -138,6 +140,9 @@ export function registerSessionContextMenus(scope, slots, t) {
     }],
   }), 'session-delete: session context menu')
 
+  // The header "…" menu is its own target family (`sessionHeader`), declared by
+  // `@deepseek-ai/dsh-client-ui-conversation` in 0.3; the sidebar row and the
+  // title breadcrumb share the `session` family registered above.
   scope.effect(() => menus.register({
     id: 'chameleon.sessionHeader.delete',
     target: 'sessionHeader',

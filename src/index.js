@@ -19,9 +19,48 @@
  * user-initiated `workbench_session_gc` would clean, keeping the dry-run → apply
  * two-step flow in human hands.
  */
-import { defineTool } from '@deepseek-ai/dsh-tools'
 import { deleteSessionCore, listSessions, sweepOrphans } from './host/core.js'
 import { DeleteError, MAX_REQUEST_BYTES } from './host/util.js'
+
+/**
+ * Tool definitions are registered as plain `ToolDefinition` objects.
+ *
+ * DSH 0.3 resolves a plugin's bare `@deepseek-ai/*` imports from the plugin's
+ * own module path, and a `link:` install has no such path — that made an
+ * `import { defineTool } from '@deepseek-ai/dsh-tools'` fail the whole host half
+ * with ERR_MODULE_NOT_FOUND. `defineTool` only converts a parameter spec into
+ * JSON Schema and rejects invalid arguments, so both are done here instead: the
+ * plugin stays dependency-free and loads from any install layout.
+ */
+function defineModelTool({ name, description, parameters, execute }) {
+  const properties = {}
+  const required = []
+  for (const [key, spec] of Object.entries(parameters || {})) {
+    properties[key] = { type: spec.type, description: spec.description }
+    if (spec.required === true) required.push(key)
+  }
+  // Same shape DSH's own `defineTool` compiles a parameter spec into: an
+  // object-rooted schema with no extra required keys when nothing is required.
+  const schema = { type: 'object', properties, ...(required.length > 0 ? { required } : {}) }
+  return {
+    name,
+    description,
+    parameters: schema,
+    output: {
+      schema: { type: 'string' },
+      render: (args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args) {
+      const value = await execute(args || {})
+      return typeof value === 'string' ? value : String(value)
+    },
+  }
+}
+
+/** The argument violations the host would have rejected, in one plain sentence. */
+function invalidArgs(name, violations) {
+  return `${name} rejected its arguments: ${violations.join('; ')}`
+}
 
 export const name = 'chameleon-session-delete'
 export const inject = ['tools']
@@ -181,14 +220,16 @@ export function apply(ctx) {
     })
   })
 
-  ctx.tools.register(defineTool({
+  ctx.tools.register(defineModelTool({
     name: 'workbench_session_delete',
     description: 'Permanently delete one session: stops its agent (aborting if it cannot be proven idle), deletes its subagent sessions, removes scheduled tasks that target it, and clears the session log, projection cache and workspace accounting, plus spill files and attachments only that session referenced. Returns complete or PARTIAL with per-item failures; there is no undo.',
     parameters: {
       sessionId: { type: 'string', required: true, description: 'Target session ID (bare or session- prefixed).' },
     },
-    output: { schema: { type: 'string' }, render: (args, value) => [{ type: 'text', text: value }] },
     async execute({ sessionId }) {
+      if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+        return invalidArgs('workbench_session_delete', ['sessionId must be a non-empty string'])
+      }
       try {
         return formatDeleteReport(await deleteSessionCore(ctx, sessionId))
       } catch (error) {
@@ -197,15 +238,17 @@ export function apply(ctx) {
     },
   }))
 
-  ctx.tools.register(defineTool({
+  ctx.tools.register(defineModelTool({
     name: 'workbench_session_gc',
     description: 'Clean residue of half-deleted sessions: ghost ids in the workspace accounting, projection rows without a log, empty project directories, and (attachments=true) attachment blobs no session log references any more. Reports candidates, actual removals and failures separately; skipped entirely when the sessions root cannot be read. Dry run unless dryRun:false.',
     parameters: {
       dryRun: { type: 'boolean', description: 'Report only (default true).' },
       attachments: { type: 'boolean', description: 'Also sweep orphaned attachment blobs (slower; default false).' },
     },
-    output: { schema: { type: 'string' }, render: (args, value) => [{ type: 'text', text: value }] },
     async execute({ dryRun = true, attachments = false }) {
+      if (typeof dryRun !== 'boolean' || typeof attachments !== 'boolean') {
+        return invalidArgs('workbench_session_gc', ['dryRun and attachments must be booleans'])
+      }
       try {
         return formatGcReport(await sweepOrphans(ctx, { dryRun, attachments }), dryRun)
       } catch (error) {

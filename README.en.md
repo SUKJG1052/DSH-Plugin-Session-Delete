@@ -4,7 +4,7 @@
 
 **Delete sessions from the DeepSeek Harness UI — for real.** Archiving only hides them, and a corrupted session just won't go away. This plugin supplies the missing last step: **deletion is permanent, with no recycle bin and no undo.**
 
-Built for DSH **0.2.2-rc.5** (the web client and the desktop app alike); on an older DSH use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
+Built for DSH **0.3.0-rc.1** (the web client and the desktop app alike); on 0.2.2-rc.5 use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0), and on 0.2.1 or older use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
 
 <img width="1800" height="1020" alt="Delete-session confirmation dialog" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -21,9 +21,9 @@ Built for DSH **0.2.2-rc.5** (the web client and the desktop app alike); on an o
 
 **Logs are decoded frame by frame**: the JSONL backend appends one zstd frame per write, so a log file is a *concatenated* zstd stream and a single `zstdDecompressSync` call only returns the first frame. The plugin walks every frame, which is what makes the session's attachment references visible at all. The attachment GC then deletes only blobs **only this session referenced** that have been untouched for 30 minutes; if the scan cannot complete (unreadable log, above 64 MB, timeout) the GC is skipped entirely — "absent from a partial scan" never counts as "unreferenced".
 
-## Safety semantics (v2.2.0)
+## Safety semantics
 
-This release does one thing: it makes an irreversible delete **stop safely** in the worst case, and report what really happened.
+An irreversible delete must **stop safely** in the worst case and report what really happened.
 
 **An incomplete scan is not an empty directory**
 
@@ -65,15 +65,15 @@ About 10 seconds after start the plugin runs a **read-only probe** (residue foun
 The plugin is published on GitHub only; it installs like any other GitHub plugin.
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.2.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.0
 dsh --profile <profile> --dump-config   # optional: confirm chameleon-session-delete is in the tree
 ```
 
-**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.2.0` into "Package name or URL" → "Install" → restart DSH.
+**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.0` into "Package name or URL" → "Install" → restart DSH.
 
 **Upgrading**: in the UI, uninstall and install the new version (the install dialog says so itself: there is no automatic update yet); on the command line, run `add` again with the new version — as long as the package name is unchanged, pnpm replaces the version.
 
-**v2.2.0 changes**: the safety and reliability work described above. Behaviour changes: startup no longer applies cleanup; an agent that does not settle aborts with 409; a cascade may answer `complete: false`; an ambiguous title asks you to choose. Existing v2.0.x installs only need the tag swapped — no configuration changes.
+Per-version changes and upgrade notes live in GitHub Releases.
 
 **Uninstall**
 
@@ -109,18 +109,19 @@ npm test                    # bundle check + client smoke + host delete-chain sm
 
 | DSH version | Status |
 | --- | --- |
-| **0.2.2-rc.5** | Supported — v2.2.0 verified on Node 26.13.1: routes, tools, the delete chain, stop confirmation, partial cascade reporting, the client dialog and ambiguity handling |
-| 0.2.1 – 0.2.2-rc.4 | Not supported by v2.x: the host uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
+| **0.3.0-rc.1** | Supported — v2.3.0 verified on Node 26.13.1: routes, tools, the delete chain, stop confirmation, partial cascade reporting, the client dialog and ambiguity handling |
+| 0.2.2-rc.5 | Not supported by v2.3.0: on a pre-0.3 DSH use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| 0.2.1 – 0.2.2-rc.4 | Not supported: the host uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.2.0-rc.x | Not supported, same reason; use v1.0.7 |
 | 0.1.x | Not supported: since 0.2.0 the ui-primitives icon naming and the sidebar menu slot contract both changed |
 
-Node: `>=20`. The zstd decompression API only exists on Node 22.15+ / 24; on a runtime without it the plugin still deletes logs and accounting, it just **skips the attachment GC** (it never deletes on a guess).
+Node: `^24.22.3 || >=26.13.1` (what DSH 0.3 requires). The zstd decompression API only exists on Node 22.15+ / 24; on a runtime without it the plugin still deletes logs and accounting, it just **skips the attachment GC** (it never deletes on a guess).
 
 ## License & credits
 
 MIT — see [LICENSE](LICENSE) for the full text. This repository started from [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) and has been maintained independently against the DSH 0.2.x interfaces since v0.4.0; both the upstream and this repository's copyright notices are kept in the LICENSE file.
 
-**Development**: the v2.0.0 modular refactor (splitting `src/client/` and `src/host/`, plus the first cut of the cascade) was done by **Gemini 4 Hydrogen**; the follow-up fixes and verification (the single-file client bundle, frame-by-frame zstd log decoding, 400/404 semantics, real cascade deletion, and both smoke suites) were done by **DeepSeek V4.1 Flash**; the v2.2.0 safety work (scan-completeness accounting, stop confirmation and the concurrent-delete guard, partial-cascade reporting, ambiguity protection, and the expanded regression tests) was also done by **DeepSeek V4.1 Flash**.
+**Development**: the v2.0.0 modular refactor (splitting `src/client/` and `src/host/`, plus the first cut of the cascade) was done by **Gemini 4 Hydrogen**; the follow-up fixes and verification (the single-file client bundle, frame-by-frame zstd log decoding, 400/404 semantics, real cascade deletion, and both smoke suites) were done by **DeepSeek V4.1 Flash**; the v2.2.0 safety work (scan-completeness accounting, stop confirmation and the concurrent-delete guard, partial-cascade reporting, ambiguity protection, and the expanded regression tests) was also done by **DeepSeek V4.1 Flash**; the v2.3.0 adaptation to DSH 0.3.0-rc.1 (runtime contract review, `contextMenus` target-kind convergence, locale `bind` compatibility, version declarations and documentation) was also done by **DeepSeek V4.1 Flash**. Per-version details live in GitHub Releases.
 
 [← 简体中文](README.md)
 

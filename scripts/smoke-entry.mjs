@@ -3,13 +3,15 @@
  * Headless smoke test for the plugin ENTRY: the two HTTP routes and the two model
  * tools that `src/index.js` registers.
  *
- * `src/index.js` imports `@deepseek-ai/dsh-tools`, which only exists inside a DSH
- * installation, so a `module.registerHooks` resolver maps that one specifier to a
- * tiny local stub (`defineTool` identity). Everything else runs for real against
- * a throwaway DSH home inside the repo.
+ * `src/index.js` imports nothing from DSH: tool definitions are built as plain
+ * `ToolDefinition` objects (JSON Schema parameters plus an output renderer), so
+ * the entry loads exactly as a `link:` install would — no host package has to be
+ * resolvable from the plugin path. Everything runs for real against a throwaway
+ * DSH home inside the repo.
  *
  * What it proves:
- *   1. both routes and both tools register under the documented names;
+ *   1. both routes and both tools register under the documented names, with
+ *      machine-readable JSON Schema parameters and a text output renderer;
  *   2. a successful delete answers 200 with the structured report, a repeat
  *      answers 404 + `not-found`, a missing id answers 400, an oversized body
  *      answers 413, and an agent that will not settle answers 409 + its code and
@@ -23,17 +25,14 @@
  *   node scripts/smoke-entry.mjs
  */
 import { existsSync, mkdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
-import module from 'node:module'
 import { dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = dirname(HERE)
 const TMP = join(ROOT, '.tmp-test')
 const HOME = join(TMP, 'entry-home')
-const STUB_DIR = join(TMP, 'entry-stub')
-const STUB_FILE = join(STUB_DIR, 'dsh-tools.mjs')
 const PROJECT = '--C-Users-entry-project--'
 
 let failures = 0
@@ -47,19 +46,7 @@ const check = (label, condition, detail = '') => {
 
 rmSync(TMP, { recursive: true, force: true })
 mkdirSync(HOME, { recursive: true })
-mkdirSync(STUB_DIR, { recursive: true })
-writeFileSync(STUB_FILE, 'export function defineTool(definition) { return definition }\n')
 process.env.DSH_HOME = HOME
-
-// Resolve the host-only DSH package to the local stub before importing the entry.
-module.registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === '@deepseek-ai/dsh-tools') {
-      return { url: pathToFileURL(STUB_FILE).href, shortCircuit: true }
-    }
-    return nextResolve(specifier, context)
-  },
-})
 
 // --- fixture -----------------------------------------------------------------
 const OLD = new Date(Date.now() - 40 * 60 * 1000)
@@ -160,6 +147,30 @@ if (typeof startupDisposer === 'function') startupDisposer()
 
 const deleteRoute = routes.get('/api/chameleon.session.delete')
 const listRoute = routes.get('/api/chameleon.session.list')
+
+// The registered shape must be a plain DSH ToolDefinition: JSON Schema
+// parameters (the host validates with them) and a text output renderer.
+const deleteDefinition = tools.get('workbench_session_delete')
+const gcDefinition = tools.get('workbench_session_gc')
+check('delete tool parameters are JSON Schema',
+  deleteDefinition?.parameters?.type === 'object'
+    && deleteDefinition.parameters.properties?.sessionId?.type === 'string'
+    && Array.isArray(deleteDefinition.parameters.required)
+    && deleteDefinition.parameters.required.includes('sessionId'),
+  JSON.stringify(deleteDefinition?.parameters))
+check('gc tool parameters are JSON Schema',
+  gcDefinition?.parameters?.type === 'object'
+    && gcDefinition.parameters.properties?.dryRun?.type === 'boolean'
+    && gcDefinition.parameters.properties?.attachments?.type === 'boolean'
+    && gcDefinition.parameters.required === undefined,
+  JSON.stringify(gcDefinition?.parameters))
+check('tools declare a text output renderer',
+  deleteDefinition?.output?.schema?.type === 'string'
+    && Array.isArray(deleteDefinition.output.render({ sessionId: TARGET }, 'text'))
+    && deleteDefinition.output.render({ sessionId: TARGET }, 'text')[0]?.type === 'text',
+  JSON.stringify(deleteDefinition?.output?.schema))
+const rejected = await deleteDefinition.execute({ sessionId: 42 })
+check('delete tool rejects a non-string sessionId without acting', /rejected its arguments/.test(rejected), rejected)
 
 const post = (body) => deleteRoute.fetch(new Request('http://localhost/api/chameleon.session.delete', {
   method: 'POST',

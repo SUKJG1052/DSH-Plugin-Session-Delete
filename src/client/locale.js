@@ -66,6 +66,9 @@ export const en = {
 
 /** Module-level handle to the client LocaleRuntime; refreshed by a deferred inject. */
 let service = null
+/** Translator bound to our namespace, rebuilt when the service instance changes. */
+let bound = null
+let boundFor = null
 
 export function localeService() {
   return service
@@ -75,6 +78,8 @@ export function localeService() {
 export function adoptLocale(locale, ctx) {
   if (!locale) return
   service = locale
+  bound = null
+  boundFor = null
   try {
     if (typeof locale.register === 'function') {
       ctx.effect(() => locale.register(NS, { zh, en }))
@@ -93,8 +98,40 @@ export function fallbackLang() {
   return 'zh'
 }
 
-/** Resolve one key: locale service (ns → ns.zh → common → key) → built-in dict. */
-export function translate(key) {
+/**
+ * The namespace-bound translator (`locale.bind(ns)`), which is the current
+ * LocaleRuntime shape. Older runtimes expose `translate(ns, key)` instead; both
+ * are tried so neither a late service nor an older shell breaks the copy.
+ */
+function boundTranslator() {
+  if (!service) return null
+  if (bound !== null && boundFor === service) return bound
+  try {
+    if (typeof service.bind === 'function') {
+      const translator = service.bind(NS)
+      if (typeof translator === 'function') {
+        bound = translator
+        boundFor = service
+        return bound
+      }
+    }
+  } catch {
+    /* fall back to the two-argument form below */
+  }
+  return null
+}
+
+/** Resolve one key: bound translator → `translate(ns, key)` → built-in dict → key. */
+export function translate(key, params) {
+  const translator = boundTranslator()
+  if (translator) {
+    try {
+      const text = translator(key, params)
+      if (typeof text === 'string' && text !== key) return text
+    } catch {
+      /* fall through to the fallback chain */
+    }
+  }
   if (service && typeof service.translate === 'function') {
     const text = service.translate(NS, key)
     if (typeof text === 'string' && text !== key) return text

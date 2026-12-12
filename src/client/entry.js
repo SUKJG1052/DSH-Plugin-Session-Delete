@@ -40,15 +40,11 @@ export function apply(ctx) {
     })
   }
 
+  // 0.3 still supports the `locale` seat on a slot registration: it hands every
+  // component a live `t`. Without the service the seat is omitted and components
+  // fall back to the dictionaries in locale.js.
   const seats = () => (localeService() ? { locale: NS } : {})
-  const t = (key) => {
-    const loc = localeService()
-    if (loc && typeof loc.translate === 'function') {
-      const value = loc.translate(NS, key)
-      if (typeof value === 'string' && value !== key) return value
-    }
-    return translate(key)
-  }
+  const t = (key) => translate(key)
 
   ctx.slots.inject(SLOT, () => ctx.slots.register({
     name: SLOT,

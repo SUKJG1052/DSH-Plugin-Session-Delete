@@ -4,7 +4,7 @@
 
 **在 DeepSeek Harness 界面里彻底删除会话。** 归档只是隐藏，损坏的会话又删不掉 —— 这个插件补上最后一步：删掉就是真的删掉，**没有回收站，也不能撤销**。
 
-面向 DSH **0.2.2-rc.5**（Web 端与桌面端）；旧版本 DSH 请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
+面向 DSH **0.3.0-rc.1**（Web 端与桌面端）；仍在 0.2.2-rc.5 的请用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0)，0.2.1 及更早用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
 
 <img width="1800" height="1020" alt="删除会话确认弹窗" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -21,9 +21,9 @@
 
 **日志按 zstd 帧解码**：JSONL 后端每次写入追加一个 zstd 帧，因此日志是**拼接的 zstd 流**，单次 `zstdDecompressSync` 只解第一帧。插件逐帧走完，这样才拿得到会话引用的附件哈希 —— 附件 GC 只删「只有这个会话引用」且 30 分钟没有变动过的 blob；只要扫描不完整（日志读不出、超过 64 MB、超时），就整体跳过，绝不按「没扫到就是没引用」去删。
 
-## 安全语义（v2.2.0）
+## 安全语义
 
-这一版只做一件事：让不可逆的删除在最坏情况下也能**安全停下**，并且如实报告结果。
+不可逆的删除必须在最坏情况下也能**安全停下**，并如实报告结果。
 
 **扫描不完整 ≠ 目录为空**
 
@@ -65,15 +65,15 @@
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.2.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.0
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.2.0` →「安装」→ 重启 DSH。
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.0` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
-**v2.2.0 变更**：安全与可靠性改造（见上方「安全语义」）。删除链路的行为有变化：启动不再自动应用清理；Agent 未停稳时会中止删除并返回 409；级联可能返回 `complete: false`；标题歧义改为让你选择。已装 v2.0.x 的换 tag 重装即可，无需改配置。
+版本变化与升级说明见 GitHub Releases。
 
 **卸载**
 
@@ -98,7 +98,7 @@ npm run check:client        # 只检查生成物是否最新（改了源码没�
 npm test                    # 生成物校验 + 客户端冒烟 + host 删除链路冒烟 + 入口（路由/工具）冒烟
 ```
 
-- `src/index.js`：路由与工具注册。两个 HTTP 路由走 `connection.fetch`（`/api/chameleon.session.list`、`/api/chameleon.session.delete`），由 DSH 统一做 Host/Origin 围栏与 cookie/token 鉴权；删除失败时返回 `{ ok:false, error, code, details }`。
+- `src/index.js`：路由与工具注册。两个 HTTP 路由走 `connection.fetch`（`/api/chameleon.session.list`、`/api/chameleon.session.delete`），由 DSH 0.3 统一做 Host/Origin 围栏与 cookie/token 鉴权；删除失败时返回 `{ ok:false, error, code, details }`。
 - `src/host/`：`util`（路径与 id 安全、目录读取的「空 / 未知」区分、带超时的等待）、`logs`（zstd 帧解码、可判定完整性的日志扫描、目录删除）、`attachments`（内容寻址附件 GC，支持 dry run）、`spill`（工具输出临时文件）、`state`（投影缓存 + 工作区记账 + 空目录探测）、`cascade`（子代理与定时任务的结构化报告）、`core`（删除链路、会话列表、残留清扫、并发删除保护）。
 - `src/client/*.js`：ESM 源文件（`api` 常量、`icons`、`locale`、`storage` 本地状态清理、`services` 服务句柄与标题候选解析、`dialog`、`buttons`、`entry`）。DSH 把插件的客户端一半当作**一个** classic script 加载（`window.__ModuleLoader__.load({ id, factory })`，`require` 取 `react` / `@deepseek-ai/dsh-client-ui-primitives`），所以构建脚本把它们内联进单文件。
 - `scripts/smoke-client.mjs`：用桩 loader + 迷你 React 跑完整弹窗流程（未勾选不能删 → 勾选 → POST → 刷新列表 → 清 localStorage），并覆盖标题歧义（多候选必须选择、发送的是所选 id）、删除失败保留弹窗、找不到 / 列表不可用状态、本地状态清理的边界。
@@ -109,18 +109,19 @@ npm test                    # 生成物校验 + 客户端冒烟 + host 删除链
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| **0.2.2-rc.5** | 支持（v2.2.0 实测：Node 26.13.1；路由、工具、删除链路、停止确认、级联部分报告、客户端弹窗与歧义选择） |
-| 0.2.1 ~ 0.2.2-rc.4 | 不支持 v2.x：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
+| **0.3.0-rc.1** | 支持（v2.3.0 实测：Node 26.13.1；路由、工具、删除链路、停止确认、级联部分报告、客户端弹窗与歧义选择） |
+| 0.2.2-rc.5 | 不支持 v2.3.0：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| 0.2.1 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.2.0-rc.x | 不支持：同上，用 v1.0.7 |
 | 0.1.x | 不支持：0.2.0 起 ui-primitives 图标命名与侧栏菜单槽位契约都已变更 |
 
-Node：`>=20`。zstd 解压 API 在 Node 22.15+ / 24 才有；在没有它的运行时上插件照常删除日志与记账，只是**自动跳过附件 GC**（不会误删）。
+Node：`^24.22.3 || >=26.13.1`（DSH 0.3 的要求）。zstd 解压 API 在 Node 22.15+ / 24 才有；在没有它的运行时上插件照常删除日志与记账，只是**自动跳过附件 GC**（不会误删）。
 
 ## 许可证与致谢
 
 MIT，完整文本见 [LICENSE](LICENSE)。本仓库源自 [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) 的初始实现，自 v0.4.0 起按 DSH 0.2.x 的接口独立维护；上游与本仓库的版权声明都保留在 LICENSE 中。
 
-**开发协作**：v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、zstd 日志逐帧解码、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并发删除保护、级联部分成功报告、标题歧义保护、回归测试扩展）同样由 **DeepSeek V4.1 Flash** 完成。
+**开发协作**：v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、zstd 日志逐帧解码、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并发删除保护、级联部分成功报告、标题歧义保护、回归测试扩展）同样由 **DeepSeek V4.1 Flash** 完成；v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标类别收敛、locale `bind` 兼容、版本声明与文档更新）同样由 **DeepSeek V4.1 Flash** 完成。各版本变更细节见 GitHub Releases。
 
 [English version →](README.en.md)
 
