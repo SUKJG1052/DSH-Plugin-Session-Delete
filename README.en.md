@@ -4,7 +4,7 @@
 
 **Delete sessions from the DeepSeek Harness UI — for real.** Archiving only hides them, and a corrupted session just won't go away. This plugin supplies the missing last step: **deletion is permanent, with no recycle bin and no undo.**
 
-Built for DSH **0.3.0-rc.1** (the web client and the desktop app alike); on 0.2.2-rc.5 use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0), and on 0.2.1 or older use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
+Built for DSH **0.3.0-rc.2** (the web client and the desktop app alike); on 0.3.0-rc.1 use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1), on 0.2.2-rc.5 use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0), and on 0.2.1 or older use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
 
 <img width="1800" height="1020" alt="Delete-session confirmation dialog" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -25,7 +25,7 @@ Built for DSH **0.3.0-rc.1** (the web client and the desktop app alike); on 0.2.
 
 **Bilingual**: all copy follows the UI language (the language setting or the browser language) and switches live.
 
-**Plugins page entry**: the plugin list shows the localized title "Session Delete" and a one-line description (`locale/zh.json` / `locale/en.json`) instead of the bare package name.
+**Plugins page entry**: the plugin title falls back to the package name `@sukjg1052/dsh-plugin-session-delete`, and the description comes from the bilingual `description` in `package.json`; no separate locale files are kept.
 
 ## Safety semantics
 
@@ -66,11 +66,11 @@ An irreversible delete must **stop safely** in the worst case and report what re
 The plugin is published on GitHub only; it installs like any other GitHub plugin.
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.1
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0
 dsh --profile <profile> --dump-config   # optional: confirm chameleon-session-delete is in the tree
 ```
 
-**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.1` into "Package name or URL" → "Install" → restart DSH.
+**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0` into "Package name or URL" → "Install" → restart DSH.
 
 **Upgrading**: in the UI, uninstall and install the new version (the install dialog says so itself: there is no automatic update yet); on the command line, run `add` again with the new version — as long as the package name is unchanged, pnpm replaces the version.
 
@@ -91,27 +91,20 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 ## Development & verification
 
-The sources are modular, and **the committed `src/client.js` is generated**:
+The source is two hand-written files, with no build step and no smoke tests in the repository:
 
-```sh
-npm run build:client        # src/client/*.js  →  src/client.js (one classic script)
-npm run check:client        # fail when the bundle is stale
-npm test                    # bundle check + client smoke + host delete-chain smoke + entry (routes/tools) smoke
-```
+- `src/index.js`: the whole host half — path/id safety, session log decoding and deletion (empty vs unknown), attachment and spill cleanup, projection cache and workspace accounting, subagent and scheduled-task cascade, the delete chain, session list and residue sweep, both HTTP routes (through `connection.fetch`, so DSH applies its own Host/Origin fence and cookie/token admission; failures answer `{ ok:false, error, code, details }`), the `workbench_session_delete` / `workbench_session_gc` model tools, the read-only start probe and the concurrent-delete guard.
+- `src/client.js`: the whole client half — one classic script loaded directly by DSH (`window.__ModuleLoader__.load({ id, factory })`, with `require` providing `react` / `@deepseek-ai/dsh-client-ui-primitives`; no JSX). It holds the icon fallback, bilingual dictionaries and translator, optional services and title-candidate resolution, localStorage cleanup, the confirmation dialog, and the header button / context-menu / legacy sidebar fallback entry points.
 
-- `src/index.js`: route and tool registration. Both HTTP routes go through `connection.fetch` (`/api/chameleon.session.list`, `/api/chameleon.session.delete`), so DSH applies its own origin fence and cookie/token admission; a failed delete answers `{ ok:false, error, code, details }`.
-- `src/host/`: `util` (path/id safety, the empty-vs-unknown directory distinction, bounded waits), `logs` (log decompression, completeness-aware scans, directory removal), `attachments` (content-addressed attachment GC with a dry run), `spill` (tool-output temp files), `state` (projection cache + workspace accounting + empty-directory probing), `cascade` (structured subagent / scheduled-task reports), `core` (delete chain, session list, residue sweep, concurrent-delete guard).
-- `src/client/*.js`: ESM sources (`api` constants, `icons`, `locale`, `storage` for local session state, `services` for service handles and title-candidate resolution, `dialog`, `buttons`, `entry`). DSH loads a plugin's client half as **one** classic script (`window.__ModuleLoader__.load({ id, factory })`, with `require` providing `react` / `@deepseek-ai/dsh-client-ui-primitives`), so the build inlines the modules into that single file.
-- `scripts/smoke-client.mjs`: a stub loader plus a tiny React drives the whole dialog flow (confirm disabled until acknowledged → POST → list refresh → localStorage cleanup), and covers an ambiguous title (several candidates, explicit choice, the chosen id is POSTed), a failed delete that keeps the dialog open, the not-found / list-unavailable states, and the edge cases of local-state cleanup.
-- `scripts/smoke-host.mjs`: runs the real delete chain against throwaway DSH homes in the repo, in ten scenarios: complete scan + cascade + attachment GC; dry run writing nothing while apply removes only proven orphans; an incomplete scan deleting nothing; idle and scope timeouts aborting the delete; a log that cannot be removed keeping the workspace accounting (and succeeding on retry); cascade partial failures and duplicates reported item by item; a missing schedule service; concurrent deletes rejected; an empty sessions root reported as skipped.
-- `scripts/smoke-entry.mjs`: stubs the host-only `@deepseek-ai/dsh-tools` and verifies the two HTTP routes and both tools register, the `200/400/404/409/413` statuses and their `{ code, details }` error bodies, the complete/partial tool copy, and that the start-time probe is read-only and disposable.
+The contract in "Safety semantics" above remains the behaviour boundary when changing the host delete chain.
 
 ## Compatibility
 
 | DSH version | Status |
 | --- | --- |
-| **0.3.0-rc.1** | Supported — v2.3.1 verified on Node 26.13.1: routes, tools, the delete chain, live-session release, stop confirmation, partial cascade reporting, the client dialog and ambiguity handling |
-| 0.2.2-rc.5 | Not supported by v2.3.x: on a pre-0.3 DSH use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| **0.3.0-rc.2** | Supported — v2.4.0 verified on Node 26.13.1: single-file sources, routes, tools, the delete chain, live-session release, stop confirmation, partial cascade reporting, the client dialog and ambiguity handling |
+| 0.3.0-rc.1 | Not supported by v2.4.x: use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
+| 0.2.2-rc.5 | Not supported by v2.4.x: on a pre-0.3 DSH use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.1 – 0.2.2-rc.4 | Not supported: the host uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.2.0-rc.x | Not supported, same reason; use v1.0.7 |
 | 0.1.x | Not supported: since 0.2.0 the ui-primitives icon naming and the sidebar menu slot contract both changed |

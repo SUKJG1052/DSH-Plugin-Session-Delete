@@ -4,7 +4,7 @@
 
 **在 DeepSeek Harness 界面里彻底删除会话。** 归档只是隐藏，损坏的会话又删不掉 —— 这个插件补上最后一步：删掉就是真的删掉，**没有回收站，也不能撤销**。
 
-面向 DSH **0.3.0-rc.1**（Web 端与桌面端）；仍在 0.2.2-rc.5 的请用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0)，0.2.1 及更早用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
+面向 DSH **0.3.0-rc.2**（Web 端与桌面端）；仍在 0.3.0-rc.1 的请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1)，0.2.2-rc.5 用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0)，0.2.1 及更早用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
 
 <img width="1800" height="1020" alt="删除会话确认弹窗" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -25,18 +25,18 @@
 
 **中英双语**：所有文案跟随界面语言（设置里的语言或浏览器语言）实时切换。
 
-**插件页展示**：插件列表里显示本地化标题「删除会话」与一句说明（`locale/zh.json` / `locale/en.json`），不再是包名。
+**插件页展示**：插件标题回退为包名 `@sukjg1052/dsh-plugin-session-delete`，介绍取自 `package.json` 的中英并排 `description`，不再单独维护 locale 文件。
 
 ## 安装
 
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.1
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.3.1` →「安装」→ 重启 DSH。
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
@@ -57,20 +57,18 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 ## 开发与验证
 
-源码是模块化的，**仓库里提交的 `src/client.js` 是生成物**：
+源码只有两个手写文件，没有构建步骤，也没有入库的冒烟测试：
 
-```sh
-npm run build:client        # src/client/*.js  →  src/client.js（单文件 classic script）
-npm run check:client        # 只检查生成物是否最新（改了源码没重建会失败）
-npm test                    # 生成物校验 + 客户端冒烟 + host 删除链路冒烟 + 入口（路由/工具）冒烟
-```
+- `src/index.js`：宿主端全部逻辑 —— 路径与 id 安全、会话日志读取与删除（区分「空 / 未知」）、附件与 spill 清理、投影缓存与工作区记账、子代理与定时任务级联、删除链路与会话列表 / 残留清扫、两个 HTTP 路由（走 `connection.fetch`，由 DSH 统一做 Host/Origin 围栏与 cookie/token 鉴权；失败返回 `{ ok:false, error, code, details }`）、`workbench_session_delete` / `workbench_session_gc` 两个模型工具、启动时的只读探测与并发删除保护。
+- `src/client.js`：客户端全部逻辑 —— DSH 直接加载的单文件 classic script（`window.__ModuleLoader__.load({ id, factory })`，`require` 取 `react` / `@deepseek-ai/dsh-client-ui-primitives`，无 JSX）。包含图标回退、中英词典与翻译、可选服务与标题候选解析、localStorage 清理、确认弹窗，以及头部按钮、上下文菜单与旧侧栏菜单回退入口。
 
 ## 兼容性
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| **0.3.0-rc.1** | 支持（v2.3.1 实测：Node 26.13.1；路由、工具、删除链路、活会话释放、停止确认、级联部分报告、客户端弹窗与歧义选择） |
-| 0.2.2-rc.5 | 不支持 v2.3.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| **0.3.0-rc.2** | 支持（v2.4.0 实测：Node 26.13.1；单文件源码、路由、工具、删除链路、活会话释放、停止确认、级联部分报告、客户端弹窗与歧义选择） |
+| 0.3.0-rc.1 | 不支持 v2.4.x：请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
+| 0.2.2-rc.5 | 不支持 v2.4.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.0 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.1.x | 不支持：0.2.0 起 ui-primitives 图标命名与侧栏菜单槽位契约都已变更 |
 
