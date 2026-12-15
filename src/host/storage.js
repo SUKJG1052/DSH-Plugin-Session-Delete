@@ -1,7 +1,7 @@
 /**
  * Storage-state cleanup: projection cache rows and workspace accounting.
  */
-import { sessionIdVariants } from './core.js'
+import { errorCode, sessionIdVariants } from './core.js'
 
 /**
  * Storage-state removal: the projection-cache row and the workspace accounting.
@@ -17,18 +17,27 @@ import { sessionIdVariants } from './core.js'
  * the registry is guarded: before it starts, its getters throw.
  */
 
-/** The projection-cache `sessions` table, or `null` when the service is absent. */
-function projectionTable(ctx) {
+/**
+ * Read the projection-cache `sessions` table. `error` is non-null only when the
+ * service exists but could not be read; an absent profile/domain is a fact.
+ */
+function projectionCache(ctx) {
   const storageDomain = ctx.get('storageDomain')
-  if (!storageDomain || typeof storageDomain.get !== 'function') return null
+  if (!storageDomain || typeof storageDomain.get !== 'function') return { table: null, error: null }
   try {
     const domain = storageDomain.get('session_projcache')
-    if (!domain || typeof domain.table !== 'function') return null
+    if (!domain || typeof domain.table !== 'function') return { table: null, error: null }
     const table = domain.table('sessions')
-    return table && typeof table.delete === 'function' ? table : null
-  } catch {
-    return null
+    return { table: table || null, error: null }
+  } catch (error) {
+    return { table: null, error: errorCode(error) }
   }
+}
+
+/** The projection-cache `sessions` table when it can delete, otherwise `null`. */
+function projectionTable(ctx) {
+  const { table } = projectionCache(ctx)
+  return table && typeof table.delete === 'function' ? table : null
 }
 
 /**
@@ -39,17 +48,10 @@ function projectionTable(ctx) {
  *   answer is a fact rather than an assumption.
  */
 async function projectionRowExists(ctx, sessionId) {
-  const storageDomain = ctx.get('storageDomain')
-  if (!storageDomain || typeof storageDomain.get !== 'function') return false
-  let table = null
-  try {
-    const domain = storageDomain.get('session_projcache')
-    if (!domain || typeof domain.table !== 'function') return false
-    table = domain.table('sessions')
-  } catch {
-    return false
-  }
-  if (!table || typeof table.get !== 'function') return null
+  const { table, error } = projectionCache(ctx)
+  if (error) return null
+  if (!table) return false
+  if (typeof table.get !== 'function') return null
   try {
     for (const variant of sessionIdVariants(sessionId)) {
       if (table.get(variant) !== undefined) return true
@@ -60,21 +62,54 @@ async function projectionRowExists(ctx, sessionId) {
   }
 }
 
-/** Remove the session's projection-cache row (table `sessions` of the domain). */
+/**
+ * Remove the session's projection-cache row and verify every successful delete.
+ *
+ * @returns `{ removed, status, failures }` where `status` is one of
+ *   `removed`, `absent`, `failed`, `partial` or `unknown`. A rejection and a
+ *   resolved-but-no-op delete are both failures, never "absent".
+ */
 async function removeProjectionRows(ctx, sessionId) {
-  const table = projectionTable(ctx)
-  if (!table) return false
-  let removed = false
-  for (const variant of sessionIdVariants(sessionId)) {
-    try {
-      if (typeof table.get === 'function' && table.get(variant) === undefined) continue
-      await table.delete(variant)
-      removed = true
-    } catch {
-      /* try the other spelling */
-    }
+  const { table, error } = projectionCache(ctx)
+  if (error) return { removed: false, status: 'unknown', failures: [{ id: sessionId, error }] }
+  if (!table) return { removed: false, status: 'absent', failures: [] }
+  if (typeof table.delete !== 'function') {
+    return { removed: false, status: 'unknown', failures: [{ id: sessionId, error: 'delete-unavailable' }] }
   }
-  return removed
+  let removed = false
+  const failures = []
+  for (const variant of sessionIdVariants(sessionId)) {
+    if (typeof table.get === 'function') {
+      let exists
+      try {
+        exists = table.get(variant) !== undefined
+      } catch (readError) {
+        failures.push({ id: variant, error: errorCode(readError) })
+        continue
+      }
+      if (!exists) continue
+    }
+    try {
+      await table.delete(variant)
+    } catch (deleteError) {
+      failures.push({ id: variant, error: errorCode(deleteError) })
+      continue
+    }
+    if (typeof table.get === 'function') {
+      try {
+        if (table.get(variant) !== undefined) {
+          failures.push({ id: variant, error: 'row-still-present' })
+          continue
+        }
+      } catch (verifyError) {
+        failures.push({ id: variant, error: errorCode(verifyError) })
+        continue
+      }
+    }
+    removed = true
+  }
+  const status = failures.length > 0 ? (removed ? 'partial' : 'failed') : (removed ? 'removed' : 'absent')
+  return { removed, status, failures }
 }
 
 const asStrings = (value) => (Array.isArray(value) ? value.map(String) : [])
@@ -225,6 +260,7 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
 }
 
 export { projectionTable }
+export { projectionCache }
 export { projectionRowExists }
 export { removeProjectionRows }
 export { asStrings }

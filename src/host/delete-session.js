@@ -277,7 +277,11 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
   // (f) Remove the log directory, then the projection-cache row, then the log
   // again: a mid-flight dispose may recreate the directory.
   let removal = removeSessionDirs(sessionId)
-  const projRemoved = await removeProjectionRows(ctx, sessionId)
+  const projectionRemoval = await removeProjectionRows(ctx, sessionId)
+  const projRemoved = projectionRemoval.removed
+  for (const failure of projectionRemoval.failures) {
+    failures.push({ stage: 'projcache', id: failure.id || sessionId, error: failure.error })
+  }
   let verification = findSessionDirsDetailed(sessionId)
   for (let round = 1; round <= LOG_VERIFY_ROUNDS; round += 1) {
     if (verification.complete && verification.found.length === 0) break
@@ -307,6 +311,8 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
         failed: [...removal.failed, ...verification.failed],
         logRemoved: removal.removed > 0,
         projRemoved,
+        projStatus: projectionRemoval.status,
+        projFailures: projectionRemoval.failures,
         session,
         agent: live.agent,
         cascade,
@@ -320,6 +326,7 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
   const dirRemoved = removal.removed > 0
   const deletedSomething = dirRemoved
     || projRemoved
+    || projectionRemoval.failures.length > 0
     || workspaceRemoved
     || detached
     || live.agent.matched
@@ -359,7 +366,7 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
     flushed,
     detached,
     cascade,
-    storage: { logRemoved: dirRemoved, logVerified, projRemoved, workspaceRemoved },
+    storage: { logRemoved: dirRemoved, logVerified, projRemoved, projStatus: projectionRemoval.status, workspaceRemoved },
     residue,
     failures,
     skipped,

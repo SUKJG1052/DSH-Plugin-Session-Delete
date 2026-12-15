@@ -17,6 +17,17 @@ function formatSide(label, report) {
   return parts.join(',')
 }
 
+function formatProjection(storage) {
+  if (!storage.projStatus) return storage.projRemoved ? 'removed' : 'absent'
+  return {
+    removed: 'removed',
+    absent: 'absent',
+    failed: 'failed',
+    unknown: 'unknown',
+    partial: 'partially-removed',
+  }[storage.projStatus] || storage.projStatus
+}
+
 /** Human summary: complete vs partial first, then each stage, then every failure. */
 function formatDeleteReport(result) {
   // A visited-id repeat is a no-op, not a deleted session. In particular it has
@@ -31,7 +42,7 @@ function formatDeleteReport(result) {
     `Agent: matched=${result.agent.matched}, cancel=${result.agent.cancelRequested}, idle=${result.agent.idle}, scope=${result.agent.scope}${result.agent.idleError ? ` (${result.agent.idleError})` : ''}${result.agent.scopeError ? ` (${result.agent.scopeError})` : ''}`,
     `Session: flushed=${result.flushed}, detached=${result.detached}, lease=${result.session.lease}`,
     `Cascade: ${formatSide('subagents', result.cascade.subagents)}; ${formatSide('schedules', result.cascade.schedules)}; childSessions=${result.cascade.childSessions}`,
-    `Storage: log=${result.storage.logRemoved ? 'removed' : 'absent'}${result.storage.logVerified ? '+verified' : ' (unverified)'}, projcache=${result.storage.projRemoved ? 'removed' : 'absent'}, workspace=${result.storage.workspaceRemoved ? 'cleared' : 'unchanged'}`,
+    `Storage: log=${result.storage.logRemoved ? 'removed' : 'absent'}${result.storage.logVerified ? '+verified' : ' (unverified)'}, projcache=${formatProjection(result.storage)}, workspace=${result.storage.workspaceRemoved ? 'cleared' : 'unchanged'}`,
     `Residue: spill=${result.residue.spillRemoved}, attachments=${formatAttachments(result.residue.attachments)}, emptyDirs=${result.residue.emptyDirsRemoved}`,
   ]
   if (result.jobs.killed > 0 || result.jobs.failed.length > 0) {
