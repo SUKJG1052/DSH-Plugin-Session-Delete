@@ -98,9 +98,9 @@ window.__ModuleLoader__.load({
      * The dictionaries are registered with the client `locale` service under our
      * namespace; slot entries declare `locale: NS` so the renderer hands each
      * component a live `t` seat. A composition without the service still renders:
-     * `translate()` falls back to the dictionaries, chosen by browser language, and
-     * `useLocaleRevision()` re-renders when the service arrives late or the user
-     * switches language.
+     * the runtime's `translate()` falls back to the dictionaries, chosen by browser
+     * language, and `useLocaleRevision(rt)` re-renders when the service arrives late
+     * or the user switches language.
      */
 
     const NS = 'session-delete'
@@ -1050,150 +1050,150 @@ window.__ModuleLoader__.load({
 
     function makeDeleteSessionDialog(rt) {
       return function DeleteSessionDialog(props) {
-      const t = (props && props.t) || rt.translate
-      useLocaleRevision(rt)
-      const [target, setTarget] = useState(null)
-      const [selectedId, setSelectedId] = useState(null)
-      const [acknowledged, setAcknowledged] = useState(false)
-      const [busy, setBusy] = useState(false)
-      const [error, setError] = useState(null)
+        const t = (props && props.t) || rt.translate
+        useLocaleRevision(rt)
+        const [target, setTarget] = useState(null)
+        const [selectedId, setSelectedId] = useState(null)
+        const [acknowledged, setAcknowledged] = useState(false)
+        const [busy, setBusy] = useState(false)
+        const [error, setError] = useState(null)
 
-      const openWith = useCallback((resolved) => {
-        setTarget(resolved || null)
-        setSelectedId(null)
-        setAcknowledged(false)
-        setError(null)
-        setBusy(false)
-      }, [])
+        const openWith = useCallback((resolved) => {
+          setTarget(resolved || null)
+          setSelectedId(null)
+          setAcknowledged(false)
+          setError(null)
+          setBusy(false)
+        }, [])
 
-      useEffect(() => {
-        const handler = (event) => {
-          const detail = event && event.detail ? event.detail : {}
-          const resolved = resolveTargetFromStore(detail, sessionSnapshotOf(rt.services.sessions))
-          // 'unknown' means the store has not loaded: the host list decides.
-          if (resolved && resolved.status !== 'unknown') {
-            openWith(resolved)
+        useEffect(() => {
+          const handler = (event) => {
+            const detail = event && event.detail ? event.detail : {}
+            const resolved = resolveTargetFromStore(detail, sessionSnapshotOf(rt.services.sessions))
+            // 'unknown' means the store has not loaded: the host list decides.
+            if (resolved && resolved.status !== 'unknown') {
+              openWith(resolved)
+              return
+            }
+            const want = normalizeTitle(detail.title)
+            if (!want) return
+            lookupOnHost(want, openWith)
+          }
+          window.addEventListener(EVENT, handler)
+          return () => window.removeEventListener(EVENT, handler)
+        }, [openWith])
+
+        const close = useCallback(() => {
+          if (busy) return
+          setTarget(null)
+          setError(null)
+        }, [busy])
+
+        const confirm = useCallback(() => {
+          if (busy || !acknowledged || !target) return
+          const chosen = chosenCandidate(target, selectedId)
+          const targetId = validSessionId(chosen && chosen.sessionId)
+          // The id must be a valid path segment at the moment of the request; a
+          // title-derived target must also still be listed, so a stale dialog cannot
+          // delete a session the user did not mean. An explicitly-passed id comes from
+          // a live entry point and may legitimately be ahead of the list snapshot.
+          const explicit = Boolean(chosen && chosen.explicit)
+          if (!targetId || (!explicit && !stillKnown(targetId, rt.services.sessions))) {
+            setError(t('dialog.staleTarget'))
             return
           }
-          const want = normalizeTitle(detail.title)
-          if (!want) return
-          lookupOnHost(want, openWith)
+          setBusy(true)
+          setError(null)
+          performDelete(rt, targetId, t, () => setTarget(null)).catch((reason) => {
+            // Keep the dialog open so the user sees the failure and can retry.
+            setBusy(false)
+            setError(reason && reason.message ? reason.message : String(reason))
+          })
+        }, [busy, acknowledged, target, selectedId, t])
+
+        if (!target) return null
+
+        const ambiguous = target.status === 'ambiguous'
+        const candidates = ambiguous ? (target.candidates || []) : []
+        const chosenId = ambiguous ? validSessionId(selectedId) : validSessionId(target.sessionId)
+        const deletable = target.status === 'resolved' || ambiguous
+        const canConfirm = deletable && !busy && acknowledged && Boolean(chosenId)
+
+        const description = target.status === 'not-found'
+          ? t('dialog.notFoundDesc')
+          : target.status === 'unreachable'
+            ? t('dialog.listUnavailable')
+            : ambiguous
+              ? t('dialog.ambiguousDesc')
+              : target.running
+                ? t('dialog.runningDesc')
+                : t('dialog.deleteDesc')
+
+        const body = []
+        body.push(h('div', { key: 'desc', style: metaStyle },
+          t('dialog.session'), target.title || t('dialog.untitled')))
+        body.push(h('div', { key: 'descText', style: metaStyle }, description))
+
+        if (ambiguous) {
+          body.push(h('div', { key: 'choices', style: choiceListStyle },
+            candidates.map((candidate) => h('label', { key: candidate.sessionId, style: choiceRowStyle },
+              h('input', {
+                type: 'radio',
+                name: 'chameleon-delete-target',
+                value: candidate.sessionId,
+                checked: selectedId === candidate.sessionId,
+                disabled: busy,
+                onChange: () => setSelectedId(candidate.sessionId),
+              }),
+              h('span', { style: choiceTitleStyle },
+                candidate.title || t('dialog.untitled'),
+                candidate.running ? h('span', { style: badgeStyle }, t('dialog.runningBadge')) : null,
+                h('span', { style: choiceIdStyle }, `${t('dialog.sessionId')}${candidate.sessionId}`))))))
+        } else if (target.status === 'resolved' && target.sessionId) {
+          body.push(h('div', { key: 'sessionId', style: metaStyle }, `${t('dialog.sessionId')}${target.sessionId}`))
         }
-        window.addEventListener(EVENT, handler)
-        return () => window.removeEventListener(EVENT, handler)
-      }, [openWith])
 
-      const close = useCallback(() => {
-        if (busy) return
-        setTarget(null)
-        setError(null)
-      }, [busy])
-
-      const confirm = useCallback(() => {
-        if (busy || !acknowledged || !target) return
-        const chosen = chosenCandidate(target, selectedId)
-        const targetId = validSessionId(chosen && chosen.sessionId)
-        // The id must be a valid path segment at the moment of the request; a
-        // title-derived target must also still be listed, so a stale dialog cannot
-        // delete a session the user did not mean. An explicitly-passed id comes from
-        // a live entry point and may legitimately be ahead of the list snapshot.
-        const explicit = Boolean(chosen && chosen.explicit)
-        if (!targetId || (!explicit && !stillKnown(targetId, rt.services.sessions))) {
-          setError(t('dialog.staleTarget'))
-          return
+        if (deletable && (ambiguous ? candidates.some((candidate) => candidate.running && candidate.sessionId === selectedId) : target.running)) {
+          body.push(h('div', { key: 'warn', style: warnStyle }, t('dialog.runningWarn')))
         }
-        setBusy(true)
-        setError(null)
-        performDelete(rt, targetId, t, () => setTarget(null)).catch((reason) => {
-          // Keep the dialog open so the user sees the failure and can retry.
-          setBusy(false)
-          setError(reason && reason.message ? reason.message : String(reason))
-        })
-      }, [busy, acknowledged, target, selectedId, t])
 
-      if (!target) return null
-
-      const ambiguous = target.status === 'ambiguous'
-      const candidates = ambiguous ? (target.candidates || []) : []
-      const chosenId = ambiguous ? validSessionId(selectedId) : validSessionId(target.sessionId)
-      const deletable = target.status === 'resolved' || ambiguous
-      const canConfirm = deletable && !busy && acknowledged && Boolean(chosenId)
-
-      const description = target.status === 'not-found'
-        ? t('dialog.notFoundDesc')
-        : target.status === 'unreachable'
-          ? t('dialog.listUnavailable')
-          : ambiguous
-            ? t('dialog.ambiguousDesc')
-            : target.running
-              ? t('dialog.runningDesc')
-              : t('dialog.deleteDesc')
-
-      const body = []
-      body.push(h('div', { key: 'desc', style: metaStyle },
-        t('dialog.session'), target.title || t('dialog.untitled')))
-      body.push(h('div', { key: 'descText', style: metaStyle }, description))
-
-      if (ambiguous) {
-        body.push(h('div', { key: 'choices', style: choiceListStyle },
-          candidates.map((candidate) => h('label', { key: candidate.sessionId, style: choiceRowStyle },
+        if (deletable) {
+          body.push(h('label', { key: 'ack', style: optStyle },
             h('input', {
-              type: 'radio',
-              name: 'chameleon-delete-target',
-              value: candidate.sessionId,
-              checked: selectedId === candidate.sessionId,
+              type: 'checkbox',
+              checked: acknowledged,
               disabled: busy,
-              onChange: () => setSelectedId(candidate.sessionId),
+              onChange: (event) => setAcknowledged(event.target.checked),
             }),
-            h('span', { style: choiceTitleStyle },
-              candidate.title || t('dialog.untitled'),
-              candidate.running ? h('span', { style: badgeStyle }, t('dialog.runningBadge')) : null,
-              h('span', { style: choiceIdStyle }, `${t('dialog.sessionId')}${candidate.sessionId}`))))))
-      } else if (target.status === 'resolved' && target.sessionId) {
-        body.push(h('div', { key: 'sessionId', style: metaStyle }, `${t('dialog.sessionId')}${target.sessionId}`))
-      }
+            t('dialog.ack')))
+        }
 
-      if (deletable && (ambiguous ? candidates.some((candidate) => candidate.running && candidate.sessionId === selectedId) : target.running)) {
-        body.push(h('div', { key: 'warn', style: warnStyle }, t('dialog.runningWarn')))
-      }
+        if (busy) body.push(h('div', { key: 'busy', style: statusStyle }, t('dialog.deleting')))
+        if (error) body.push(h('div', { key: 'err', style: errStyle, role: 'alert' }, error))
 
-      if (deletable) {
-        body.push(h('label', { key: 'ack', style: optStyle },
-          h('input', {
-            type: 'checkbox',
-            checked: acknowledged,
-            disabled: busy,
-            onChange: (event) => setAcknowledged(event.target.checked),
-          }),
-          t('dialog.ack')))
-      }
-
-      if (busy) body.push(h('div', { key: 'busy', style: statusStyle }, t('dialog.deleting')))
-      if (error) body.push(h('div', { key: 'err', style: errStyle, role: 'alert' }, error))
-
-      return h(Modal, {
-        open: true,
-        onClose: close,
-        title: t('dialog.title'),
-        closeLabel: t('dialog.cancel'),
-        description,
-        footer: [
-          h('button', {
-            key: 'cancel',
-            type: 'button',
-            disabled: busy,
-            onClick: close,
-            style: { ...cancelBtnStyle, ...(busy ? { opacity: 0.5, cursor: 'default' } : {}) },
-          }, t('dialog.cancel')),
-          h('button', {
-            key: 'confirm',
-            type: 'button',
-            disabled: !canConfirm,
-            onClick: confirm,
-            style: { ...dangerBtnStyle, ...(canConfirm ? {} : { opacity: 0.5, cursor: 'default' }) },
-          }, busy ? t('dialog.confirming') : t('dialog.confirm')),
-        ],
-      }, body)
+        return h(Modal, {
+          open: true,
+          onClose: close,
+          title: t('dialog.title'),
+          closeLabel: t('dialog.cancel'),
+          description,
+          footer: [
+            h('button', {
+              key: 'cancel',
+              type: 'button',
+              disabled: busy,
+              onClick: close,
+              style: { ...cancelBtnStyle, ...(busy ? { opacity: 0.5, cursor: 'default' } : {}) },
+            }, t('dialog.cancel')),
+            h('button', {
+              key: 'confirm',
+              type: 'button',
+              disabled: !canConfirm,
+              onClick: confirm,
+              style: { ...dangerBtnStyle, ...(canConfirm ? {} : { opacity: 0.5, cursor: 'default' }) },
+            }, busy ? t('dialog.confirming') : t('dialog.confirm')),
+          ],
+        }, body)
       }
     }
 
