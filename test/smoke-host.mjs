@@ -23,7 +23,7 @@
  *   - the residue sweep is a dry run unless asked to apply, and reports
  *     candidates, actual removals and failures separately.
  *
- *   node scripts/smoke-host.mjs
+ *   node test/smoke-host.mjs
  */
 import fs, { existsSync, mkdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
 import { dirname, join } from 'node:path'

@@ -17,7 +17,6 @@ import { describe, test } from 'node:test'
 
 import { encodeSegment } from '../src/host/core.js'
 import { deleteSessionCore } from '../src/host/delete-session.js'
-import { formatDeleteFailure, formatDeleteReport, formatGcReport } from '../src/host/presentation.js'
 import { projectionRowExists, removeProjectionRows } from '../src/host/storage.js'
 import { sweepOrphans } from '../src/host/sessions.js'
 
@@ -125,7 +124,7 @@ function loadClient(storage) {
 }
 
 describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
-  test('重复结果具备完整形状，格式化时不会抛错也不会声称删掉了会话', async () => {
+  test('重复结果具备完整形状且不声称执行了删除', async () => {
     const duplicate = await deleteSessionCore({}, 'session-visited', { visited: new Set(['session-visited']) })
     assert.equal(duplicate.duplicate, true)
     assert.equal(duplicate.ok, true)
@@ -134,15 +133,9 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
       assert.equal(Object.hasOwn(duplicate.agent, key), true, `duplicate.agent.${key}`)
     }
     assert.equal(duplicate.storage.projStatus, 'not-applicable')
-
-    const text = formatDeleteReport(duplicate)
-    assert.match(text, /Skipped/i)
-    assert.match(text, /duplicate/i)
-    assert.doesNotMatch(text, /^Deleted /m)
-    assert.doesNotMatch(text, /projcache=/)
   })
 
-  test('投影删除抛错或静默未生效时进入失败列表，格式化不再称 absent/removed', async () => {
+  test('投影删除抛错或静默未生效时进入失败列表并标明 failed', async () => {
     await withTemporaryHome(async (home) => {
       for (const behavior of ['throw', 'noop']) {
         const target = `projection-${behavior}`
@@ -174,13 +167,6 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
         assert.equal(failure.id, target)
         assert.equal(failure.error, behavior === 'throw' ? 'EACCES' : 'row-still-present')
         assert.equal(rows.has(target), true)
-
-        const text = formatDeleteReport(result)
-        assert.match(text, /^Deleted .*: PARTIAL/m)
-        assert.match(text, /projcache=failed/)
-        assert.doesNotMatch(text, /projcache=(?:absent|removed)/)
-        assert.match(text, /projcache/)
-        assert.match(text, behavior === 'throw' ? /EACCES/ : /row-still-present/)
       }
     })
   })
@@ -226,10 +212,6 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
         assert.equal(report.applied, false)
         assert.ok(report.failures.some((entry) => entry.part === 'attachments' && entry.id === hash && entry.error === 'EACCES'))
         assert.equal(existsSync(orphan), true)
-        const text = formatGcReport(report, false)
-        assert.match(text, /Failures:/)
-        assert.match(text, new RegExp(hash))
-        assert.match(text, /EACCES/)
       } finally {
         fs.rmSync = realRmSync
       }
@@ -261,9 +243,6 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
         assert.equal(result.residue.attachments.failures[0].error, 'EBUSY')
         assert.ok(result.failures.some((entry) => entry.stage === 'attachment' && entry.id === hash && entry.error === 'EBUSY'))
         assert.equal(existsSync(blob), true)
-        const text = formatDeleteReport(result)
-        assert.match(text, /PARTIAL/)
-        assert.match(text, /EBUSY/)
       } finally {
         fs.rmSync = realRmSync
       }
@@ -296,7 +275,7 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
     })
   })
 
-  test('级联已删除子会话与任务后释放失败：不再声称什么都没删，失败摘要列出已删子会话', async () => {
+  test('级联已删除子会话与任务后释放失败：错误消息与详情如实记录已有删除', async () => {
     await withTemporaryHome(async (home) => {
       const parent = 'parent-release-failure'
       const child = 'child-already-deleted'
@@ -347,13 +326,6 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
       assert.equal(error.details.cascade.childSessions, 1)
       assert.deepEqual(Array.from(error.details.cascade.deletedChildIds), [child])
       assert.equal(error.details.cascade.schedules.deleted, 1)
-
-      const text = formatDeleteFailure(error)
-      assert.match(text, /Stopped at: release/)
-      assert.doesNotMatch(text, /no later step ran/)
-      assert.match(text, /already removed/i)
-      assert.ok(text.includes(child), text)
-      assert.match(text, /schedules=1/)
     })
   })
 

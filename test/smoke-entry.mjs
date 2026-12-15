@@ -1,28 +1,23 @@
 #!/usr/bin/env node
 /**
- * Headless smoke test for the plugin ENTRY: the two HTTP routes and the two model
- * tools that `src/index.js` registers.
+ * Headless smoke test for the plugin ENTRY: the two HTTP routes that
+ * `src/index.js` registers, and the absence of any model tools.
  *
- * `src/index.js` imports nothing from DSH: tool definitions are built as plain
- * `ToolDefinition` objects (JSON Schema parameters plus an output renderer), so
- * the entry loads exactly as a `link:` install would — no host package has to be
- * resolvable from the plugin path. Everything runs for real against a throwaway
- * DSH home inside the repo.
+ * `src/index.js` imports nothing from DSH, so the entry loads exactly as a
+ * `link:` install would. Everything runs for real against a throwaway DSH home
+ * inside the repo.
  *
  * What it proves:
- *   1. both routes and both tools register under the documented names, with
- *      machine-readable JSON Schema parameters and a text output renderer;
- *   2. a successful delete answers 200 with the structured report, a repeat
+ *   1. both routes register under the documented names;
+ *   2. the entry does not depend on the `tools` service or register model tools;
+ *   3. a successful delete answers 200 with the structured report, a repeat
  *      answers 404 + `not-found`, a missing id answers 400, an oversized body
  *      answers 413, and an agent that will not settle answers 409 + its code and
- *      details (with the log untouched);
- *   3. the list route answers `{ ok: true, sessions }`;
- *   4. `workbench_session_delete` renders complete, the failure code and where it
- *      stopped; `workbench_session_gc` defaults to a dry run and lists
- *      candidates;
+ *      details (with the log untouched, then a retry through the route succeeds);
+ *   4. the list route answers `{ ok: true, sessions }`;
  *   5. the start-time probe is read-only and disposes cleanly.
  *
- *   node scripts/smoke-entry.mjs
+ *   node test/smoke-entry.mjs
  */
 import { existsSync, mkdirSync, rmSync, writeFileSync, utimesSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -79,7 +74,6 @@ writeSession('cccccccc-1111-2222-3333-444444444444')
 
 // --- fake plugin context -----------------------------------------------------
 const routes = new Map()
-const tools = new Map()
 const log = { info: [] }
 const pinned = new Set([TARGET, STUCK])
 const agents = new Map()
@@ -124,53 +118,22 @@ const ctx = {
   },
   effect: effectOf,
   logger: { info: (message) => { log.info.push(String(message)) } },
-  tools: {
-    register: (definition) => {
-      tools.set(definition.name, definition)
-      return () => {}
-    },
-  },
 }
 
-const { apply } = await import('../src/index.js')
+const { apply, inject } = await import('../src/index.js')
 
-console.log('plugin entry: routes + tools')
+console.log('plugin entry: routes only')
 apply(ctx)
 
 // --- registration ------------------------------------------------------------
 check('registers the list route', routes.has('/api/chameleon.session.list'))
 check('registers the delete route', routes.has('/api/chameleon.session.delete'))
-check('registers workbench_session_delete', tools.has('workbench_session_delete'))
-check('registers workbench_session_gc', tools.has('workbench_session_gc'))
+check('declares no tools dependency', Array.isArray(inject) && !inject.includes('tools'), JSON.stringify(inject))
 check('startup probe is armed and disposable', typeof startupDisposer === 'function')
 if (typeof startupDisposer === 'function') startupDisposer()
 
 const deleteRoute = routes.get('/api/chameleon.session.delete')
 const listRoute = routes.get('/api/chameleon.session.list')
-
-// The registered shape must be a plain DSH ToolDefinition: JSON Schema
-// parameters (the host validates with them) and a text output renderer.
-const deleteDefinition = tools.get('workbench_session_delete')
-const gcDefinition = tools.get('workbench_session_gc')
-check('delete tool parameters are JSON Schema',
-  deleteDefinition?.parameters?.type === 'object'
-    && deleteDefinition.parameters.properties?.sessionId?.type === 'string'
-    && Array.isArray(deleteDefinition.parameters.required)
-    && deleteDefinition.parameters.required.includes('sessionId'),
-  JSON.stringify(deleteDefinition?.parameters))
-check('gc tool parameters are JSON Schema',
-  gcDefinition?.parameters?.type === 'object'
-    && gcDefinition.parameters.properties?.dryRun?.type === 'boolean'
-    && gcDefinition.parameters.properties?.attachments?.type === 'boolean'
-    && gcDefinition.parameters.required === undefined,
-  JSON.stringify(gcDefinition?.parameters))
-check('tools declare a text output renderer',
-  deleteDefinition?.output?.schema?.type === 'string'
-    && Array.isArray(deleteDefinition.output.render({ sessionId: TARGET }, 'text'))
-    && deleteDefinition.output.render({ sessionId: TARGET }, 'text')[0]?.type === 'text',
-  JSON.stringify(deleteDefinition?.output?.schema))
-const rejected = await deleteDefinition.execute({ sessionId: 42 })
-check('delete tool rejects a non-string sessionId without acting', /rejected its arguments/.test(rejected), rejected)
 
 const post = (body) => deleteRoute.fetch(new Request('http://localhost/api/chameleon.session.delete', {
   method: 'POST',
@@ -221,26 +184,12 @@ check('the 409 says nothing was deleted', /nothing was deleted/.test(blockedBody
 check('the 409 carries structured details', Boolean(blockedBody.details && blockedBody.details.stage === 'stop'), JSON.stringify(blockedBody.details))
 check('the 409 keeps the log', existsSync(stuckDir))
 
-// --- model tools -------------------------------------------------------------
-const deleteTool = tools.get('workbench_session_delete')
-const gcTool = tools.get('workbench_session_gc')
-
-const failedText = await deleteTool.execute({ sessionId: STUCK })
-check('delete tool surfaces the failure code', /Code: agent-idle-error/.test(failedText), failedText.split('\n').slice(0, 3).join(' | '))
-check('delete tool says where it stopped', /Stopped at: stop/.test(failedText), failedText)
-
+// A retry through the public HTTP route succeeds once the live agent is gone.
 agents.delete(STUCK)
-const okText = await deleteTool.execute({ sessionId: STUCK })
-check('delete tool reports a complete delete', /Deleted .*: complete\./.test(okText), okText.split('\n')[0])
-check('delete tool lists the agent/cascade/storage stages', /Agent: matched=/.test(okText) && /Cascade: /.test(okText) && /Storage: /.test(okText), okText)
-
-const missingText = await deleteTool.execute({ sessionId: TARGET })
-check('delete tool reports a missing session instead of pretending', /Delete failed: session not found/.test(missingText), missingText.split('\n')[0])
-
-const gcText = await gcTool.execute({})
-check('gc tool defaults to a dry run', /^Dry run:/m.test(gcText), gcText.split('\n')[0])
-check('gc tool lists candidates', /Candidates:/m.test(gcText), gcText)
-check('gc tool tells the user how to apply', /dryRun:false/.test(gcText), gcText)
+const retried = await post({ sessionId: STUCK })
+const retriedBody = await retried.json()
+check('retry through the route succeeds after the agent is gone', retried.status === 200 && retriedBody.ok === true && retriedBody.complete === true, JSON.stringify(retriedBody))
+check('the successful retry removes the previously kept log', !existsSync(stuckDir))
 
 console.log(failures === 0 ? '\nsmoke-entry: all checks passed' : `\nsmoke-entry: ${failures} check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

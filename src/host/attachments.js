@@ -204,7 +204,7 @@ function gcSessionAttachments(sessionId, hashes) {
 }
 
 /**
- * Global attachment GC for the maintenance tool: delete blobs no persisted
+ * Global attachment GC for the maintenance sweep: delete blobs no persisted
  * session log references any more. Skipped entirely when the session-log scan or
  * any log read cannot complete.
  *
