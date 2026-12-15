@@ -54,10 +54,6 @@ function referencedAttachmentHashes(excludeNames, budgetMs) {
   return referenced
 }
 
-// ============================================================================
-// 3. Attachments and spill files
-// ============================================================================
-
 /**
  * Content-addressed attachment store (`~/.dsh/attachments/v1`).
  *
@@ -112,18 +108,23 @@ function makeDeletable(target) {
   }
 }
 
+/** Remove one blob path after clearing the read-only attribute. */
+function removeBlobPath(target) {
+  try {
+    const stat = fs.lstatSync(target)
+    makeDeletable(target)
+    if (stat.isDirectory()) fs.rmSync(target, { recursive: true, force: true })
+    else fs.rmSync(target, { force: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
 function removeAttachmentBlob(hash) {
   let removed = false
   for (const target of attachmentBlobPaths(hash)) {
-    try {
-      const stat = fs.lstatSync(target)
-      makeDeletable(target)
-      if (stat.isDirectory()) fs.rmSync(target, { recursive: true, force: true })
-      else fs.rmSync(target, { force: true })
-      removed = true
-    } catch {
-      /* absent */
-    }
+    if (removeBlobPath(target)) removed = true
   }
   return removed
 }
@@ -263,15 +264,7 @@ function gcOrphanAttachments({ dryRun = false } = {}) {
         }
         report.candidates += 1
         if (dryRun) continue
-        try {
-          const stat = fs.lstatSync(target)
-          makeDeletable(target)
-          if (stat.isDirectory()) fs.rmSync(target, { recursive: true, force: true })
-          else fs.rmSync(target, { force: true })
-          report.removed += 1
-        } catch {
-          /* report only */
-        }
+        if (removeBlobPath(target)) report.removed += 1
       }
     }
   }

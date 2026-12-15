@@ -7,12 +7,9 @@ import { fileURLToPath } from 'node:url'
 import { describe, test } from 'node:test'
 import vm from 'node:vm'
 
-import {
-  deleteSessionCore,
-  encodeSegment,
-  listSessions,
-  sweepOrphans,
-} from '../src/index.js'
+import { encodeSegment } from '../src/host/core.js'
+import { deleteSessionCore } from '../src/host/delete-session.js'
+import { listSessions, sweepOrphans } from '../src/host/sessions.js'
 
 const CLIENT_PATH = fileURLToPath(new URL('../src/client.js', import.meta.url))
 

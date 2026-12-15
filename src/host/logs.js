@@ -10,10 +10,6 @@ import { encodeSegment, errorCode, readDirDetailed, sessionIdVariants, sessionsR
 /** Compressed-log ceiling: a huge log skips the scan instead of risking a giant decode. */
 const MAX_LOG_BYTES = 64 * 1024 * 1024
 
-// ============================================================================
-// 2. Session logs
-// ============================================================================
-
 /**
  * Persistent session logs: locate, read (decompress), delete.
  *
@@ -73,11 +69,6 @@ function sessionLogScan() {
   return scan
 }
 
-/** Every persisted session directory, as `{name, dir}` (read-only callers only). */
-function sessionLogDirs() {
-  return sessionLogScan().dirs
-}
-
 /**
  * Log directories belonging to one session (either id spelling), reporting
  * whether the scan below the sessions root could be trusted.
@@ -116,11 +107,6 @@ function findSessionDirsDetailed(sessionId) {
     }
   }
   return result
-}
-
-/** Log directories belonging to one session (either id spelling). */
-function findSessionDirs(sessionId) {
-  return findSessionDirsDetailed(sessionId).found
 }
 
 /**

@@ -3,10 +3,6 @@
  */
 import { sessionIdVariants } from './core.js'
 
-// ============================================================================
-// 4. Storage state
-// ============================================================================
-
 /**
  * Storage-state removal: the projection-cache row and the workspace accounting.
  *

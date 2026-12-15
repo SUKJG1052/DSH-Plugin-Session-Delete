@@ -15,7 +15,9 @@ import vm from 'node:vm'
 import zlib from 'node:zlib'
 import { describe, test } from 'node:test'
 
-import { deleteSessionCore, encodeSegment, sweepOrphans } from '../src/index.js'
+import { encodeSegment } from '../src/host/core.js'
+import { deleteSessionCore } from '../src/host/delete-session.js'
+import { sweepOrphans } from '../src/host/sessions.js'
 
 const CLIENT_PATH = fileURLToPath(new URL('../src/client.js', import.meta.url))
 const PROJECT = '--C-Users-contracts-project--'

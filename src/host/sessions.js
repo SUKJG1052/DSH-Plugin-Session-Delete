@@ -82,12 +82,6 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
     candidates: { checked: 0, projRows: [], accounting: [], emptyDirs: [], attachments: null },
     removed: { projRows: 0, accounting: 0, emptyDirs: 0, attachments: null },
     failures: [],
-    // Flat counters kept for older callers.
-    checked: 0,
-    accountingRemoved: 0,
-    projRowsRemoved: 0,
-    emptyDirsRemoved: 0,
-    attachments: null,
   }
 
   if (!scan.complete) {
@@ -117,7 +111,6 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
     }
     for (const [id] of rows || []) {
       report.candidates.checked += 1
-      report.checked += 1
       if (existsOnDisk(stored, id)) continue
       report.candidates.projRows.push(id)
       if (dryRun) continue
@@ -133,7 +126,6 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
         continue
       }
       report.removed.projRows += 1
-      report.projRowsRemoved += 1
     }
   }
 
@@ -167,7 +159,6 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
       for (const entry of accountingCandidates) {
         report.candidates.accounting.push(entry)
         report.candidates.checked += 1
-        report.checked += 1
       }
 
       if (!dryRun) {
@@ -175,7 +166,6 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
           const changed = await applyAccountingRemoval(registry, entry)
           if (changed === true) {
             report.removed.accounting += 1
-            report.accountingRemoved += 1
           } else if (changed !== false) {
             report.failures.push({ part: 'accounting', id: entry.id, error: changed })
           }
@@ -191,7 +181,6 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
       try {
         fs.rmdirSync(dir)
         report.removed.emptyDirs += 1
-        report.emptyDirsRemoved += 1
       } catch (error) {
         report.failures.push({ part: 'empty-dir', id: dir, error: errorCode(error) })
       }
@@ -203,7 +192,6 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
       const result = gcOrphanAttachments({ dryRun })
       report.candidates.attachments = result
       if (!dryRun) report.removed.attachments = result
-      report.attachments = result
       if (result.skipped) {
         report.incomplete = true
         if (!report.reason) report.reason = result.reason || 'attachment reference scan incomplete'

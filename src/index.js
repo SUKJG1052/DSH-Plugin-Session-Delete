@@ -5,7 +5,7 @@
  * startup probe. Host implementation lives in responsibility-focused native ESM
  * modules under ./host/; this entry is the composition root. No build step.
  */
-import { DeleteError, encodeSegment, messageOf } from './host/core.js'
+import { DeleteError, messageOf } from './host/core.js'
 import { deleteSessionCore } from './host/delete-session.js'
 import { listSessions, sweepOrphans } from './host/sessions.js'
 import { formatDeleteFailure, formatDeleteReport, formatGcReport } from './host/presentation.js'
@@ -13,12 +13,8 @@ import { formatDeleteFailure, formatDeleteReport, formatGcReport } from './host/
 /** Largest delete request body accepted (the payload is one session id). */
 const MAX_REQUEST_BYTES = 64 * 1024
 
-// ============================================================================
-// 7. Plugin entry: routes, tools and start probe
-// ============================================================================
-
 /**
- * Plugin entry (host half).
+ * Plugin entry (host half): routes, tools and start probe.
  *
  * Registers
  *   GET/HEAD /api/chameleon.session.list   — session list for the client's title→id
@@ -210,7 +206,7 @@ function apply(ctx) {
   })
 }
 
-// Internal exports remain available to the local regression harness; the plugin
-// loader only reads name / inject / apply. They are the same public module API
-// as v2.4.0.
-export { name, inject, apply, deleteSessionCore, listSessions, sweepOrphans, encodeSegment }
+// The loader only consumes these three exports. Tests import implementation
+// modules directly; keeping this surface small stops entry helpers becoming an
+// accidental second public API.
+export { name, inject, apply }

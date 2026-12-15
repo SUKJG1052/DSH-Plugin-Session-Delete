@@ -61,7 +61,7 @@ function encodeLog(lines) {
   return Buffer.concat(parts.map((part) => zlib.zstdCompressSync(Buffer.from(part, 'utf8'))))
 }
 
-const { encodeSegment } = await import('../src/index.js')
+const { encodeSegment } = await import('../src/host/core.js')
 
 function writeSession(id, lines = [{ type: 'message' }]) {
   const dir = join(HOME, 'sessions', PROJECT, encodeSegment(id))

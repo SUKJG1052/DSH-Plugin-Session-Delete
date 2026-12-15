@@ -11,12 +11,8 @@ import { cleanupWorkspaceAccounting, projectionRowExists, removeProjectionRows }
 import { cleanupSchedules, cleanupSubagents, emptyCascadeReport } from './cascade.js'
 import { detachLiveSession, flushSessionIfLive, resolveLimits, stopLiveWork, verifySessionRelease } from './live-session.js'
 
-// ============================================================================
-// 6. Delete chain, session list and residue sweep
-// ============================================================================
-
 /**
- * The delete chain, the session list and the residue sweep.
+ * The delete chain for one session.
  *
  * Two invariants drive the order below:
  *

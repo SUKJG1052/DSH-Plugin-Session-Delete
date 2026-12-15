@@ -4,10 +4,6 @@
  */
 import { errorCode, sessionIdVariants } from './core.js'
 
-// ============================================================================
-// 5. Cascade cleanup
-// ============================================================================
-
 /**
  * Cascade cleanup: a session's subagent tree and the scheduled tasks that target
  * it.

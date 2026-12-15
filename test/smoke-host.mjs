@@ -47,7 +47,9 @@ const check = (label, condition, detail = '') => {
 rmSync(TMP, { recursive: true, force: true })
 mkdirSync(TMP, { recursive: true })
 
-const { deleteSessionCore, listSessions, sweepOrphans, encodeSegment } = await import('../src/index.js')
+const { deleteSessionCore } = await import('../src/host/delete-session.js')
+const { listSessions, sweepOrphans } = await import('../src/host/sessions.js')
+const { encodeSegment } = await import('../src/host/core.js')
 
 // --- fixtures ----------------------------------------------------------------
 const OLD = new Date(Date.now() - 40 * 60 * 1000)
