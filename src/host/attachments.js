@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { attachmentsRoot, encodeSegment, readDirSafe, sessionIdVariants } from './core.js'
+import { attachmentsRoot, encodeSegment, errorCode, readDirSafe, sessionIdVariants } from './core.js'
 import { findSessionDirsDetailed, readLogTextFromDir, sessionLogScan } from './logs.js'
 
 /** A blob younger than this may belong to a turn that is still settling (or another live session). */
@@ -115,18 +115,22 @@ function removeBlobPath(target) {
     makeDeletable(target)
     if (stat.isDirectory()) fs.rmSync(target, { recursive: true, force: true })
     else fs.rmSync(target, { force: true })
-    return true
-  } catch {
-    return false
+    return { removed: true, error: null, missing: false }
+  } catch (error) {
+    const code = errorCode(error)
+    return { removed: false, error: code, missing: code === 'ENOENT' || code === 'ENOTDIR' }
   }
 }
 
 function removeAttachmentBlob(hash) {
   let removed = false
+  const failures = []
   for (const target of attachmentBlobPaths(hash)) {
-    if (removeBlobPath(target)) removed = true
+    const outcome = removeBlobPath(target)
+    if (outcome.removed) removed = true
+    else if (!outcome.missing) failures.push({ hash, error: outcome.error })
   }
-  return removed
+  return { removed, failures }
 }
 
 /** Remove the hash-prefix directories left empty after blob removal. */
@@ -159,7 +163,7 @@ function removeEmptyAttachmentDirs() {
  *   means a scan was incomplete, so nothing was deleted.
  */
 function gcSessionAttachments(sessionId, hashes) {
-  const result = { candidates: hashes ? hashes.size : 0, removed: 0, keptReferenced: 0, keptFresh: 0, skipped: false }
+  const result = { candidates: hashes ? hashes.size : 0, removed: 0, keptReferenced: 0, keptFresh: 0, skipped: false, failures: [] }
   if (!(hashes instanceof Set)) {
     // The session's own references are unknown: deleting any blob would be a guess.
     result.skipped = true
@@ -192,7 +196,9 @@ function gcSessionAttachments(sessionId, hashes) {
       result.keptFresh += 1
       continue
     }
-    if (removeAttachmentBlob(hash)) result.removed += 1
+    const removal = removeAttachmentBlob(hash)
+    if (removal.removed) result.removed += 1
+    for (const failure of removal.failures) result.failures.push(failure)
   }
   return result
 }
@@ -216,6 +222,7 @@ function gcOrphanAttachments({ dryRun = false } = {}) {
     emptyDirs: 0,
     skipped: false,
     reason: null,
+    failures: [],
   }
   const referenced = new Set()
   const scan = sessionLogScan()
@@ -264,7 +271,9 @@ function gcOrphanAttachments({ dryRun = false } = {}) {
         }
         report.candidates += 1
         if (dryRun) continue
-        if (removeBlobPath(target)) report.removed += 1
+        const outcome = removeBlobPath(target)
+        if (outcome.removed) report.removed += 1
+        else if (!outcome.missing) report.failures.push({ hash: blob.name, error: outcome.error })
       }
     }
   }

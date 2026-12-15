@@ -352,6 +352,9 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
     warnings.push('empty-dir-cleanup-failed')
   }
   for (const failure of live.jobs.failed) failures.push({ stage: 'job', id: failure.id, error: failure.error })
+  for (const failure of residue.attachments?.failures || []) {
+    failures.push({ stage: 'attachment', id: failure.hash, error: failure.error })
+  }
   if (residue.attachments && residue.attachments.skipped) warnings.push('attachment-gc-skipped')
 
   const complete = failures.length === 0

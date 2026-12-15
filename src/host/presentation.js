@@ -6,7 +6,9 @@ import { DeleteError, messageOf } from './core.js'
 function formatAttachments(report) {
   if (!report) return 'not-scanned'
   const base = `removed=${report.removed}, keptReferenced=${report.keptReferenced}, keptFresh=${report.keptFresh}`
-  return report.skipped ? `${base}, skipped=incomplete-scan` : base
+  const skipped = report.skipped ? ', skipped=incomplete-scan' : ''
+  const failed = report.failures && report.failures.length > 0 ? `, failed=${report.failures.length}` : ''
+  return `${base}${skipped}${failed}`
 }
 
 function formatSide(label, report) {

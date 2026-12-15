@@ -192,6 +192,13 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
       const result = gcOrphanAttachments({ dryRun })
       report.candidates.attachments = result
       if (!dryRun) report.removed.attachments = result
+      for (const failure of result.failures || []) {
+        report.failures.push({ part: 'attachments', id: failure.hash || null, error: failure.error })
+      }
+      if (result.failures && result.failures.length > 0) {
+        report.incomplete = true
+        if (!report.reason) report.reason = 'attachment cleanup could not be completed'
+      }
       if (result.skipped) {
         report.incomplete = true
         if (!report.reason) report.reason = result.reason || 'attachment reference scan incomplete'
