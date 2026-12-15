@@ -155,31 +155,6 @@ window.__ModuleLoader__.load({
       'toast.partial': 'Session deleted, but some items could not be cleaned up (see the delete report)',
     }
 
-    /** Module-level handle to the client LocaleRuntime; refreshed by a deferred inject. */
-    let service = null
-    /** Translator bound to our namespace, rebuilt when the service instance changes. */
-    let bound = null
-    let boundFor = null
-
-    function localeService() {
-      return service
-    }
-
-    /** Register our dictionaries when the service exists; a no-op keeps the fallback live. */
-    function adoptLocale(locale, ctx) {
-      if (!locale) return
-      service = locale
-      bound = null
-      boundFor = null
-      try {
-        if (typeof locale.register === 'function') {
-          ctx.effect(() => locale.register(NS, { zh, en }))
-        }
-      } catch {
-        /* namespace already registered: keep the existing copy */
-      }
-    }
-
     function fallbackLang() {
       if (typeof navigator === 'undefined') return 'zh'
       for (const tag of (navigator.languages || []).concat([navigator.language])) {
@@ -187,56 +162,6 @@ window.__ModuleLoader__.load({
         if (primary === 'zh' || primary === 'en') return primary
       }
       return 'zh'
-    }
-
-    /**
-     * The namespace-bound translator (`locale.bind(ns)`), which is the current
-     * LocaleRuntime shape. Older runtimes expose `translate(ns, key)` instead; both
-     * are tried so neither a late service nor an older shell breaks the copy.
-     */
-    function boundTranslator() {
-      if (!service) return null
-      if (bound !== null && boundFor === service) return bound
-      try {
-        if (typeof service.bind === 'function') {
-          const translator = service.bind(NS)
-          if (typeof translator === 'function') {
-            bound = translator
-            boundFor = service
-            return bound
-          }
-        }
-      } catch {
-        /* fall back to the two-argument form below */
-      }
-      return null
-    }
-
-    /** Resolve one key: bound translator → `translate(ns, key)` → built-in dict → key. */
-    function translate(key, params) {
-      const translator = boundTranslator()
-      if (translator) {
-        try {
-          const text = translator(key, params)
-          if (typeof text === 'string' && text !== key) return text
-        } catch {
-          /* fall through to the fallback chain */
-        }
-      }
-      if (service && typeof service.translate === 'function') {
-        const text = service.translate(NS, key)
-        if (typeof text === 'string' && text !== key) return text
-      }
-      return (fallbackLang() === 'en' ? en : zh)[key] || key
-    }
-
-    /** Re-render on locale snapshot changes (late service arrival, language switch). */
-    function useLocaleRevision() {
-      const [, setRevision] = useState(0)
-      useEffect(() => {
-        if (!service || typeof service.subscribe !== 'function') return undefined
-        return service.subscribe(() => setRevision((value) => value + 1))
-      }, [])
     }
 
     // ============================================================================
@@ -252,18 +177,13 @@ window.__ModuleLoader__.load({
      *   contextMenus — structured session / sessionHeader context menus + notify toast
      *
      * Every service may be absent at apply time (minimal compositions, deferred
-     * service graph), so each is grabbed eagerly and refreshed by a deferred inject;
-     * components read through these getters, never through a captured variable.
+     * service graph). Each `apply` owns one runtime object; components close over
+     * that object, never over a module-level cache shared with another apply.
      *
      * Target resolution never guesses. A title is a display label, not an identity:
      * it is only accepted when exactly ONE session matches, and several matches
      * become an explicit choice instead of an automatic pick.
      */
-
-    let sessions = null
-    let uiWorkspace = null
-    let workspaces = null
-    let contextMenus = null
 
     /**
      * Read one optional service without assuming the current context declared it.
@@ -293,48 +213,138 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    function sessionsService() {
-      return sessions
+    /** Read the live list snapshot without letting a missing store throw into rendering. */
+    function sessionSnapshotOf(service) {
+      try {
+        return service && service.list && typeof service.list.getSnapshot === 'function'
+          ? service.list.getSnapshot()
+          : null
+      } catch {
+        return null
+      }
     }
 
-    function uiWorkspaceService() {
-      return uiWorkspace
+    /**
+     * Per-apply state. Locale is observable on this object from the first render,
+     * even when the real locale service arrives later. Components subscribe to
+     * this runtime rather than reaching for a mutable module-level singleton.
+     */
+    function createRuntime(ctx) {
+      const services = { sessions: null, uiWorkspace: null, workspaces: null, contextMenus: null }
+      const localeListeners = new Set()
+      let locale = null
+      let bound = null
+      let boundFor = null
+      let unsubscribeLocale = null
+      let disposed = false
+
+      for (const name of ['sessions', 'uiWorkspace', 'workspaces']) {
+        services[name] = serviceValue(ctx, name)
+        if (!services[name]) {
+          ctx.inject([name], (scope) => { services[name] = serviceValue(scope, name) })
+        }
+      }
+
+      function notifyLocale() {
+        for (const listener of Array.from(localeListeners)) listener()
+      }
+
+      function boundTranslator() {
+        if (!locale) return null
+        if (bound !== null && boundFor === locale) return bound
+        try {
+          if (typeof locale.bind === 'function') {
+            const translator = locale.bind(NS)
+            if (typeof translator === 'function') {
+              bound = translator
+              boundFor = locale
+              return bound
+            }
+          }
+        } catch {
+          /* fall back to the two-argument form below */
+        }
+        return null
+      }
+
+      /** Resolve one key: bound translator → `translate(ns, key)` → built-in dict → key. */
+      function translate(key, params) {
+        const translator = boundTranslator()
+        if (translator) {
+          try {
+            const text = translator(key, params)
+            if (typeof text === 'string' && text !== key) return text
+          } catch {
+            /* fall through to the fallback chain */
+          }
+        }
+        if (locale && typeof locale.translate === 'function') {
+          const text = locale.translate(NS, key)
+          if (typeof text === 'string' && text !== key) return text
+        }
+        return (fallbackLang() === 'en' ? en : zh)[key] || key
+      }
+
+      /** Register dictionaries and bridge the real locale service into this runtime. */
+      function setLocale(next) {
+        if (!next || disposed || next === locale) return
+        if (unsubscribeLocale) {
+          try { unsubscribeLocale() } catch { /* old runtime already gone */ }
+          unsubscribeLocale = null
+        }
+        locale = next
+        bound = null
+        boundFor = null
+        const adopted = next
+        try {
+          if (typeof adopted.register === 'function') {
+            ctx.effect(() => adopted.register(NS, { zh, en }))
+          }
+        } catch {
+          /* namespace already registered: keep the existing copy */
+        }
+        try {
+          if (typeof adopted.subscribe === 'function') {
+            const off = adopted.subscribe(notifyLocale)
+            if (typeof off === 'function') unsubscribeLocale = off
+            else if (off && typeof off.dispose === 'function') unsubscribeLocale = () => off.dispose()
+          }
+        } catch {
+          /* a non-observable locale still translates through bind/translate */
+        }
+        notifyLocale()
+      }
+
+      function subscribeLocale(listener) {
+        if (disposed) return () => {}
+        localeListeners.add(listener)
+        return () => localeListeners.delete(listener)
+      }
+
+      function dispose() {
+        if (disposed) return
+        disposed = true
+        localeListeners.clear()
+        if (unsubscribeLocale) {
+          try { unsubscribeLocale() } catch { /* already disposed */ }
+          unsubscribeLocale = null
+        }
+      }
+
+      return {
+        services,
+        setLocale,
+        translate,
+        subscribeLocale,
+        dispose,
+        locale: () => locale,
+      }
     }
 
-    function workspacesService() {
-      return workspaces
-    }
-
-    function contextMenusService() {
-      return contextMenus
-    }
-
-    /** Adopt optional services now when present, and again whenever they appear. */
-    function adoptServices(ctx) {
-      sessions = serviceValue(ctx, 'sessions')
-      if (!sessions) {
-        ctx.inject(['sessions'], (scope) => {
-          sessions = serviceValue(scope, 'sessions')
-        })
-      }
-      uiWorkspace = serviceValue(ctx, 'uiWorkspace')
-      if (!uiWorkspace) {
-        ctx.inject(['uiWorkspace'], (scope) => {
-          uiWorkspace = serviceValue(scope, 'uiWorkspace')
-        })
-      }
-      workspaces = serviceValue(ctx, 'workspaces')
-      if (!workspaces) {
-        ctx.inject(['workspaces'], (scope) => {
-          workspaces = serviceValue(scope, 'workspaces')
-        })
-      }
-      contextMenus = serviceValue(ctx, 'contextMenus')
-      if (!contextMenus) {
-        ctx.inject(['contextMenus'], (scope) => {
-          contextMenus = serviceValue(scope, 'contextMenus')
-        })
-      }
+    /** Re-render on runtime locale changes (late service arrival, language switch). */
+    function useLocaleRevision(rt) {
+      const [, setRevision] = useState(0)
+      useEffect(() => rt.subscribeLocale(() => setRevision((value) => value + 1)), [])
     }
 
     function normalizeTitle(title) {
@@ -475,19 +485,10 @@ window.__ModuleLoader__.load({
      *   must choose), `'not-found'` (no match) or `'unknown'` (the store has not
      *   loaded yet, so the host list decides).
      */
-    function resolveTargetFromStore(detail) {
+    function resolveTargetFromStore(detail, snapshot) {
       const input = detail || {}
       const rawId = validSessionId(input.sessionId)
       const title = input.title || null
-      const service = sessions
-      let snapshot = null
-      try {
-        if (service && service.list && typeof service.list.getSnapshot === 'function') {
-          snapshot = service.list.getSnapshot()
-        }
-      } catch {
-        snapshot = null
-      }
       const byId = snapshot && snapshot.byId ? snapshot.byId : {}
 
       if (rawId) {
@@ -944,12 +945,9 @@ window.__ModuleLoader__.load({
     }
 
     /** Whether the live store still knows the target (when it has any snapshot at all). */
-    function stillKnown(sessionId) {
+    function stillKnown(sessionId, service) {
       try {
-        const service = sessionsService()
-        const snapshot = service && service.list && typeof service.list.getSnapshot === 'function'
-          ? service.list.getSnapshot()
-          : null
+        const snapshot = sessionSnapshotOf(service)
         const byId = snapshot && snapshot.byId ? snapshot.byId : null
         if (!byId) return true
         if (Object.keys(byId).length === 0) return true
@@ -959,9 +957,99 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function DeleteSessionDialog(props) {
-      const t = (props && props.t) || translate
-      useLocaleRevision()
+    /** The user-selected candidate that a confirmation would act on. */
+    function chosenCandidate(target, selectedId) {
+      if (!target) return null
+      if (target.status === 'ambiguous') {
+        return (target.candidates || []).find((entry) => entry.sessionId === selectedId) || null
+      }
+      return target.status === 'resolved' ? target : null
+    }
+
+    /**
+     * Run the irreversible client-side flow as a plain async function.
+     *
+     * `onAccepted` is called once the host confirmed the delete and immediately
+     * before local cleanup, so the dialog can close while notifications, refresh
+     * and next-session navigation continue independently. Those post-delete steps
+     * stay best-effort and can never turn a successful host delete into a retry.
+     */
+    async function performDelete(rt, targetId, t, onAccepted) {
+      const response = await fetch(API_DELETE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: targetId }),
+      })
+      let data = {}
+      try { data = await response.json() } catch { /* keep {} */ }
+      if (!response.ok || !data.ok) {
+        throw new Error(data.error || `delete failed (HTTP ${response.status})`)
+      }
+      const service = rt.services.sessions
+      const workspace = rt.services.uiWorkspace
+      const wsListService = rt.services.workspaces
+      const menuService = rt.services.contextMenus
+      const beforeSnapshot = sessionSnapshotOf(service)
+      const deletedCurrent = isMainSession(targetId, beforeSnapshot, workspace)
+      const partial = data.complete === false
+
+      onAccepted()
+      try { clearClientSessionState(targetId) } catch { /* best-effort */ }
+      if (Array.isArray(data.cascade && data.cascade.deletedChildIds)) {
+        for (const childId of data.cascade.deletedChildIds) {
+          try { clearClientSessionState(childId) } catch { /* best-effort */ }
+        }
+      }
+      try {
+        if (menuService && typeof menuService.notify === 'function') {
+          // A partial cleanup must never look like a clean delete.
+          menuService.notify(partial ? t('toast.partial') : t('toast.deleted'), !partial)
+        }
+      } catch {
+        /* notice is best-effort */
+      }
+
+      let done = null
+      try {
+        if (service) {
+          if (typeof service.refresh === 'function') done = service.refresh()
+          else if (typeof service.refreshList === 'function') done = service.refreshList()
+        }
+      } catch {
+        /* refresh is best-effort */
+      }
+      if (!deletedCurrent) return data
+      const openNext = () => {
+        try {
+          const snapshot = sessionSnapshotOf(service)
+          let archivedIds = []
+          try {
+            archivedIds = wsListService && wsListService.list && typeof wsListService.list.getSnapshot === 'function'
+              ? wsListService.list.getSnapshot().archivedSessionIds
+              : []
+          } catch {
+            archivedIds = []
+          }
+          const next = pickNextSessionId(targetId, snapshot, archivedIds)
+          if (workspace) {
+            if (next && typeof workspace.openSession === 'function') workspace.openSession(next)
+            else if (!next && typeof workspace.startSession === 'function') workspace.startSession()
+            else if (!next && typeof workspace.clearMain === 'function') workspace.clearMain()
+          } else if (next && service && typeof service.open === 'function') {
+            service.open(next)
+          }
+        } catch {
+          /* best-effort */
+        }
+      }
+      Promise.resolve(done).then(openNext, openNext)
+      return data
+    }
+
+    function makeDeleteSessionDialog(rt) {
+      return function DeleteSessionDialog(props) {
+      const t = (props && props.t) || rt.translate
+      useLocaleRevision(rt)
       const [target, setTarget] = useState(null)
       const [selectedId, setSelectedId] = useState(null)
       const [acknowledged, setAcknowledged] = useState(false)
@@ -979,7 +1067,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const handler = (event) => {
           const detail = event && event.detail ? event.detail : {}
-          const resolved = resolveTargetFromStore(detail)
+          const resolved = resolveTargetFromStore(detail, sessionSnapshotOf(rt.services.sessions))
           // 'unknown' means the store has not loaded: the host list decides.
           if (resolved && resolved.status !== 'unknown') {
             openWith(resolved)
@@ -1001,108 +1089,24 @@ window.__ModuleLoader__.load({
 
       const confirm = useCallback(() => {
         if (busy || !acknowledged || !target) return
-        let chosen = null
-        if (target.status === 'ambiguous') {
-          chosen = (target.candidates || []).find((entry) => entry.sessionId === selectedId) || null
-        } else if (target.status === 'resolved') {
-          chosen = target
-        }
+        const chosen = chosenCandidate(target, selectedId)
         const targetId = validSessionId(chosen && chosen.sessionId)
         // The id must be a valid path segment at the moment of the request; a
         // title-derived target must also still be listed, so a stale dialog cannot
         // delete a session the user did not mean. An explicitly-passed id comes from
         // a live entry point and may legitimately be ahead of the list snapshot.
         const explicit = Boolean(chosen && chosen.explicit)
-        if (!targetId || (!explicit && !stillKnown(targetId))) {
+        if (!targetId || (!explicit && !stillKnown(targetId, rt.services.sessions))) {
           setError(t('dialog.staleTarget'))
           return
         }
         setBusy(true)
         setError(null)
-        fetch(API_DELETE, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sessionId: targetId }),
+        performDelete(rt, targetId, t, () => setTarget(null)).catch((reason) => {
+          // Keep the dialog open so the user sees the failure and can retry.
+          setBusy(false)
+          setError(reason && reason.message ? reason.message : String(reason))
         })
-          .then(async (response) => {
-            let data = {}
-            try { data = await response.json() } catch { /* keep {} */ }
-            if (!response.ok || !data.ok) {
-              throw new Error(data.error || `delete failed (HTTP ${response.status})`)
-            }
-            const service = sessionsService()
-            const workspace = uiWorkspaceService()
-            const wsListService = workspacesService()
-            const menuService = contextMenusService()
-            let beforeSnapshot = null
-            try {
-              beforeSnapshot = service && service.list && typeof service.list.getSnapshot === 'function'
-                ? service.list.getSnapshot()
-                : null
-            } catch {
-              beforeSnapshot = null
-            }
-            const deletedCurrent = isMainSession(targetId, beforeSnapshot, workspace)
-            const partial = data.complete === false
-
-            setTarget(null)
-            try { clearClientSessionState(targetId) } catch { /* best-effort */ }
-            if (Array.isArray(data.cascade && data.cascade.deletedChildIds)) {
-              for (const childId of data.cascade.deletedChildIds) {
-                try { clearClientSessionState(childId) } catch { /* best-effort */ }
-              }
-            }
-            try {
-              if (menuService && typeof menuService.notify === 'function') {
-                // A partial cleanup must never look like a clean delete.
-                menuService.notify(partial ? t('toast.partial') : t('toast.deleted'), !partial)
-              }
-            } catch {
-              /* notice is best-effort */
-            }
-
-            let done = null
-            try {
-              if (service) {
-                if (typeof service.refresh === 'function') done = service.refresh()
-                else if (typeof service.refreshList === 'function') done = service.refreshList()
-              }
-            } catch {
-              /* refresh is best-effort */
-            }
-            if (!deletedCurrent) return
-            const openNext = () => {
-              try {
-                const snapshot = service && service.list && typeof service.list.getSnapshot === 'function'
-                  ? service.list.getSnapshot()
-                  : null
-                let archivedIds = []
-                try {
-                  archivedIds = wsListService && wsListService.list && typeof wsListService.list.getSnapshot === 'function'
-                    ? wsListService.list.getSnapshot().archivedSessionIds
-                    : []
-                } catch {
-                  archivedIds = []
-                }
-                const next = pickNextSessionId(targetId, snapshot, archivedIds)
-                if (workspace) {
-                  if (next && typeof workspace.openSession === 'function') workspace.openSession(next)
-                  else if (!next && typeof workspace.startSession === 'function') workspace.startSession()
-                  else if (!next && typeof workspace.clearMain === 'function') workspace.clearMain()
-                } else if (next && service && typeof service.open === 'function') {
-                  service.open(next)
-                }
-              } catch {
-                /* best-effort */
-              }
-            }
-            Promise.resolve(done).then(openNext, openNext)
-          })
-          .catch((reason) => {
-            // Keep the dialog open so the user sees the failure and can retry.
-            setBusy(false)
-            setError(reason && reason.message ? reason.message : String(reason))
-          })
       }, [busy, acknowledged, target, selectedId, t])
 
       if (!target) return null
@@ -1188,6 +1192,7 @@ window.__ModuleLoader__.load({
           }, busy ? t('dialog.confirming') : t('dialog.confirm')),
         ],
       }, body)
+      }
     }
 
     // ============================================================================
@@ -1238,65 +1243,67 @@ window.__ModuleLoader__.load({
       }))
     }
 
-    function lookupRunningState(sessionId) {
+    function lookupRunningState(sessionId, rt) {
       try {
-        const service = sessionsService()
-        const byId = service && service.list && typeof service.list.getSnapshot === 'function'
-          ? service.list.getSnapshot().byId
-          : null
+        const snapshot = sessionSnapshotOf(rt.services.sessions)
+        const byId = snapshot ? snapshot.byId : null
         return Boolean(byId && byId[sessionId] && byId[sessionId].running === true)
       } catch {
         return false
       }
     }
 
-    function DeleteSessionButton(props) {
-      const { sessionId, useSessions } = props
-      const t = (props && props.t) || translate
-      useLocaleRevision()
-      const sessions = useSessions ? useSessions((state) => state) : undefined
-      const summary = sessions && sessions.byId ? sessions.byId[sessionId] : undefined
-      const running = summary ? summary.running === true : false
+    function makeDeleteSessionButton(rt) {
+      return function DeleteSessionButton(props) {
+        const { sessionId, useSessions } = props
+        const t = (props && props.t) || rt.translate
+        useLocaleRevision(rt)
+        const sessions = useSessions ? useSessions((state) => state) : undefined
+        const summary = sessions && sessions.byId ? sessions.byId[sessionId] : undefined
+        const running = summary ? summary.running === true : false
 
-      const openDialog = useCallback(() => {
-        dispatchDeleteEvent(sessionId, summary && (summary.title || summary.displayTitle), running)
-      }, [sessionId, summary, running])
+        const openDialog = useCallback(() => {
+          dispatchDeleteEvent(sessionId, summary && (summary.title || summary.displayTitle), running)
+        }, [sessionId, summary, running])
 
-      return h('button', {
-        type: 'button',
-        title: running ? t('button.titleRunning') : t('button.title'),
-        'aria-label': t('button.title'),
-        style: btnStyle,
-        onClick: openDialog,
-      }, h(TrashIcon, { size: 16 }))
+        return h('button', {
+          type: 'button',
+          title: running ? t('button.titleRunning') : t('button.title'),
+          'aria-label': t('button.title'),
+          style: btnStyle,
+          onClick: openDialog,
+        }, h(TrashIcon, { size: 16 }))
+      }
     }
 
-    function SidebarDeleteMenuItem(props) {
-      const t = (props && props.t) || translate
-      useLocaleRevision()
-      const sessionId = props && props.sessionId ? props.sessionId : null
-      const title = props && props.displayTitle ? props.displayTitle : null
-      const useMenuOpenState = props && typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState : null
-      const menuState = useMenuOpenState ? useMenuOpenState() : null
-      const setMenuOpen = menuState && typeof menuState[1] === 'function' ? menuState[1] : null
+    function makeSidebarDeleteMenuItem(rt) {
+      return function SidebarDeleteMenuItem(props) {
+        const t = (props && props.t) || rt.translate
+        useLocaleRevision(rt)
+        const sessionId = props && props.sessionId ? props.sessionId : null
+        const title = props && props.displayTitle ? props.displayTitle : null
+        const useMenuOpenState = props && typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState : null
+        const menuState = useMenuOpenState ? useMenuOpenState() : null
+        const setMenuOpen = menuState && typeof menuState[1] === 'function' ? menuState[1] : null
 
-      const onSelect = useCallback(() => {
-        if (setMenuOpen) setMenuOpen(false)
-        dispatchDeleteEvent(sessionId, title, lookupRunningState(sessionId))
-      }, [sessionId, title, setMenuOpen])
+        const onSelect = useCallback(() => {
+          if (setMenuOpen) setMenuOpen(false)
+          dispatchDeleteEvent(sessionId, title, lookupRunningState(sessionId, rt))
+        }, [sessionId, title, setMenuOpen])
 
-      return h(MenuItemButton, {
-        icon: h(TrashIcon, { size: 16 }),
-        danger: true,
-        separatorBefore: true,
-        onSelect,
-      }, t('menu.delete'))
+        return h(MenuItemButton, {
+          icon: h(TrashIcon, { size: 16 }),
+          danger: true,
+          separatorBefore: true,
+          onSelect,
+        }, t('menu.delete'))
+      }
     }
 
     const CONTEXT_MENU_ICON_KEY = 'chameleon.session-delete'
 
     /** Register structured `session` and `sessionHeader` context-menu actions. */
-    function registerSessionContextMenus(scope, slots, t) {
+    function registerSessionContextMenus(rt, scope, slots) {
       // `scope` is the plugin context here, not one of the inject callbacks: read the
       // service through `ctx.get()` so 0.3 does not reject an undeclared property.
       const menus = serviceValue(scope, 'contextMenus')
@@ -1309,8 +1316,12 @@ window.__ModuleLoader__.load({
         }, ContextMenuTrashIcon))
       }
 
-      const locale = scope.get && scope.get('locale')
-      const observe = () => (locale ? [locale] : [])
+      // Resolve the locale on every observation: the service may arrive after this
+      // registration, and replacing it must invalidate the menu just the same.
+      const observe = () => {
+        const locale = serviceValue(scope, 'locale')
+        return locale ? [locale] : []
+      }
 
       scope.effect(() => menus.register({
         id: 'chameleon.session.delete',
@@ -1319,13 +1330,13 @@ window.__ModuleLoader__.load({
         observe,
         resolve: (target) => [{
           id: 'delete',
-          label: t('menu.delete'),
+          label: rt.translate('menu.delete'),
           icon: { key: CONTEXT_MENU_ICON_KEY },
           danger: true,
           separatorBefore: true,
           afterContent: true,
           run: () => {
-            dispatchDeleteEvent(target.sessionId, target.displayTitle, lookupRunningState(target.sessionId))
+            dispatchDeleteEvent(target.sessionId, target.displayTitle, lookupRunningState(target.sessionId, rt))
           },
         }],
       }), 'session-delete: session context menu')
@@ -1340,12 +1351,12 @@ window.__ModuleLoader__.load({
         observe,
         resolve: (target) => [{
           id: 'delete',
-          label: t('menu.delete'),
+          label: rt.translate('menu.delete'),
           icon: { key: CONTEXT_MENU_ICON_KEY },
           danger: true,
           separatorBefore: true,
           run: () => {
-            dispatchDeleteEvent(target.sessionId, null, lookupRunningState(target.sessionId))
+            dispatchDeleteEvent(target.sessionId, null, lookupRunningState(target.sessionId, rt))
           },
         }],
       }), 'session-delete: sessionHeader context menu')
@@ -1374,45 +1385,46 @@ window.__ModuleLoader__.load({
     const SIDEBAR_MENU_ORDER = 500
 
     function apply(ctx) {
-      adoptServices(ctx)
+      const rt = createRuntime(ctx)
+      ctx.effect(() => () => rt.dispose())
 
-      adoptLocale(serviceValue(ctx, 'locale'), ctx)
-      if (!localeService()) {
+      rt.setLocale(serviceValue(ctx, 'locale'))
+      if (!rt.locale()) {
         ctx.inject(['locale'], (scope) => {
-          adoptLocale(serviceValue(scope, 'locale'), ctx)
+          rt.setLocale(serviceValue(scope, 'locale'))
         })
       }
 
       // 0.3 still supports the `locale` seat on a slot registration: it hands every
       // component a live `t`. Without the service the seat is omitted and components
       // fall back to the dictionaries in this file.
-      const seats = () => (localeService() ? { locale: NS } : {})
-      const t = (key) => translate(key)
+      const seats = () => (rt.locale() ? { locale: NS } : {})
 
       ctx.slots.inject(SLOT, () => ctx.slots.register({
         name: SLOT,
         id: ROW_ID,
         order: 30,
         ...seats(),
-      }, DeleteSessionButton))
+      }, makeDeleteSessionButton(rt)))
 
       ctx.slots.inject(OVERLAY_SLOT, () => ctx.slots.register({
         name: OVERLAY_SLOT,
         id: DIALOG_ID,
         order: 100,
         ...seats(),
-      }, DeleteSessionDialog))
+      }, makeDeleteSessionDialog(rt)))
 
-      const contextMenus = serviceValue(ctx, 'contextMenus')
-      if (contextMenus && typeof contextMenus.register === 'function') {
-        registerSessionContextMenus(ctx, ctx.slots, t)
+      rt.services.contextMenus = serviceValue(ctx, 'contextMenus')
+      if (rt.services.contextMenus && typeof rt.services.contextMenus.register === 'function') {
+        registerSessionContextMenus(rt, ctx, ctx.slots)
       } else {
         // Wait for `contextMenus` in case it activates after us, and mount the
         // legacy sidebar row slot only when `contextMenus` never becomes active.
         let modernMounted = false
         ctx.inject(['contextMenus'], (scope) => {
+          rt.services.contextMenus = serviceValue(scope, 'contextMenus')
           modernMounted = true
-          registerSessionContextMenus(scope, ctx.slots, t)
+          registerSessionContextMenus(rt, scope, ctx.slots)
         })
         ctx.slots.inject(SIDEBAR_MENU_SLOT, () => {
           if (modernMounted || serviceValue(ctx, 'contextMenus')) return () => {}
@@ -1421,7 +1433,7 @@ window.__ModuleLoader__.load({
             id: SIDEBAR_MENU_ID,
             order: SIDEBAR_MENU_ORDER,
             ...seats(),
-          }, SidebarDeleteMenuItem)
+          }, makeSidebarDeleteMenuItem(rt))
         })
       }
 

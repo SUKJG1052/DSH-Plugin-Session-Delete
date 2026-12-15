@@ -432,13 +432,14 @@ check('not-found dialog cannot confirm', (notFoundTree?.props?.footer || [])[1]?
 // --- resolver helpers --------------------------------------------------------
 const storageTest = exported.__test
 check('resolver rejects unsafe ids', storageTest.validSessionId('../etc') === null && storageTest.validSessionId('session-1') === 'session-1')
-const dupResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Dup session' })
+const resolverSnapshot = services.sessions.list.getSnapshot()
+const dupResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Dup session' }, resolverSnapshot)
 check('resolver reports ambiguity instead of a pick', dupResolved?.status === 'ambiguous' && dupResolved.candidates.length === 2, JSON.stringify(dupResolved))
-const oneResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Other session' })
+const oneResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Other session' }, resolverSnapshot)
 check('resolver resolves a unique title', oneResolved?.status === 'resolved' && oneResolved.sessionId === 'session-other', JSON.stringify(oneResolved))
-const missingResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Nothing matches this' })
+const missingResolved = storageTest.resolveTargetFromStore({ sessionId: null, title: 'Nothing matches this' }, resolverSnapshot)
 check('resolver reports not-found', missingResolved?.status === 'not-found', JSON.stringify(missingResolved))
-const withId = storageTest.resolveTargetFromStore({ sessionId: 'session-dup-2', title: 'ignored', running: false })
+const withId = storageTest.resolveTargetFromStore({ sessionId: 'session-dup-2', title: 'ignored', running: false }, resolverSnapshot)
 check('resolver trusts an explicit id', withId?.status === 'resolved' && withId.sessionId === 'session-dup-2' && withId.running === true, JSON.stringify(withId))
 
 // --- storage helpers ---------------------------------------------------------

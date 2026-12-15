@@ -223,6 +223,7 @@ function mountStatefulClient({ storage, services, fetch }) {
     throw new Error(`意外 require: ${id}`)
   })
   const registered = []
+  const deferred = []
   const ctx = {
     get(name) { return services[name] },
     inject(names, callback) {
@@ -233,6 +234,7 @@ function mountStatefulClient({ storage, services, fetch }) {
         scope[name] = services[name]
       }
       if (ready) callback(scope)
+      else deferred.push({ names, callback, scope })
     },
     effect(fn) { return fn() },
     slots: {
@@ -244,7 +246,18 @@ function mountStatefulClient({ storage, services, fetch }) {
     },
   }
   exported.apply(ctx)
-  return { exported, window, registered, mount, storage }
+  const provide = (name, value) => {
+    services[name] = value
+    for (const entry of deferred.splice(0)) {
+      if (!entry.names.every((dependency) => Boolean(services[dependency]))) {
+        deferred.push(entry)
+        continue
+      }
+      for (const dependency of entry.names) entry.scope[dependency] = services[dependency]
+      entry.callback(entry.scope)
+    }
+  }
+  return { exported, window, registered, mount, storage, provide }
 }
 
 function dialogOf(registered) {
@@ -679,5 +692,96 @@ describe('客户端契约安全网', { concurrency: false }, () => {
     assert.equal(storage.getItem('dsh.conversation.session-other'), '其它会话草稿')
     assert.equal(storage.getItem('unrelated-key'), '保留')
     assert.equal(refreshed, 1)
+  })
+
+  test('locale 延迟到达：已打开弹窗与菜单 observe 跟随订阅刷新', () => {
+    const dictionaries = new Map()
+    const listeners = new Set()
+    let language = 'en'
+    const locale = {
+      register(namespace, entries) {
+        if (dictionaries.has(namespace)) throw new Error('namespace already registered')
+        dictionaries.set(namespace, entries)
+      },
+      bind(namespace) {
+        return (key) => dictionaries.get(namespace)?.[language]?.[key] ?? key
+      },
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      setLanguage(next) {
+        language = next
+        for (const listener of Array.from(listeners)) listener()
+      },
+      get listenerCount() { return listeners.size },
+    }
+    const snapshot = {
+      current: 'session-target',
+      ids: ['session-target'],
+      byId: { 'session-target': { title: 'Target session', running: false } },
+    }
+    const contributions = []
+    const services = {
+      sessions: { list: { getSnapshot: () => snapshot }, refresh() { return Promise.resolve() } },
+      contextMenus: {
+        register(contribution) { contributions.push(contribution); return () => {} },
+        notify() {},
+      },
+    }
+    const { window, registered, mount, provide } = mountStatefulClient({
+      storage: createMemoryStorage(),
+      services,
+      fetch: () => Promise.reject(new Error('该用例不应发起网络请求')),
+    })
+    const dialog = dialogOf(registered)
+    assert.equal(dialog.descriptor.locale, undefined, 'locale 未到时不能声明需要的 slot seat')
+    const tree = mount(dialog.component, {})
+    window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
+      detail: { sessionId: 'session-target', title: null, running: false },
+    }))
+    assert.equal(tree()?.props?.title, '删除会话')
+    assert.equal(contributions[0].observe().length, 0)
+
+    provide('locale', locale)
+
+    assert.equal(locale.listenerCount, 1, 'runtime 应订阅晚到的 locale 服务')
+    assert.equal(tree()?.props?.title, 'Delete session', '已挂载的弹窗应随晚到 locale 重绘')
+    assert.equal(contributions[0].observe()[0], locale, '菜单 observe 必须动态读取当前 locale')
+    assert.equal(contributions[1].observe()[0], locale)
+
+    locale.setLanguage('zh')
+    assert.equal(tree()?.props?.title, '删除会话')
+    locale.setLanguage('en')
+    assert.equal(tree()?.props?.title, 'Delete session')
+  })
+
+  test('slot 提前提供的 t 仍优先于 runtime 回退翻译', () => {
+    const locale = {
+      register() {},
+      subscribe() { return () => {} },
+      bind() { return (key) => `SERVICE:${key}` },
+    }
+    const snapshot = {
+      current: 'session-target',
+      ids: ['session-target'],
+      byId: { 'session-target': { title: 'Target session', running: false } },
+    }
+    const { window, registered, mount } = mountStatefulClient({
+      storage: createMemoryStorage(),
+      services: {
+        locale,
+        sessions: { list: { getSnapshot: () => snapshot }, refresh() { return Promise.resolve() } },
+        contextMenus: { register() { return () => {} }, notify() {} },
+      },
+      fetch: () => Promise.reject(new Error('该用例不应发起网络请求')),
+    })
+    const dialog = dialogOf(registered)
+    assert.equal(dialog.descriptor.locale, 'session-delete')
+    const tree = mount(dialog.component, { t: (key) => `SEAT:${key}` })
+    window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
+      detail: { sessionId: 'session-target', title: null, running: false },
+    }))
+    assert.equal(tree()?.props?.title, 'SEAT:dialog.title')
   })
 })
