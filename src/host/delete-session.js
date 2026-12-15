@@ -145,6 +145,7 @@ function duplicateResult(sessionId) {
     residue: { spillRemoved: 0, attachments: null, emptyDirsRemoved: 0 },
     failures: [],
     skipped: [],
+    warnings: [],
   }
 }
 

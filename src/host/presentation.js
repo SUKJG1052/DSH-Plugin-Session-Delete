@@ -19,6 +19,12 @@ function formatSide(label, report) {
 
 /** Human summary: complete vs partial first, then each stage, then every failure. */
 function formatDeleteReport(result) {
+  // A visited-id repeat is a no-op, not a deleted session. In particular it has
+  // not inspected live work or storage, so rendering the normal report would be
+  // both structurally unsafe (no warnings before v2.4.1) and misleading.
+  if (result.duplicate) {
+    return `Skipped ${result.sessionId}: duplicate — already handled in this delete run; no further action taken.`
+  }
   const status = result.complete ? 'complete' : `PARTIAL — ${result.failures.length} item(s) failed`
   const lines = [
     `Deleted ${result.sessionId}: ${status}.`,
