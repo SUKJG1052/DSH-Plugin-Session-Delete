@@ -693,14 +693,16 @@ window.__ModuleLoader__.load({
     /**
      * Remove per-session entries whose session is no longer in the live list.
      * `sessions` is the host payload (each item has `sessionId`); an empty list is
-     * never read as "everything is gone".
+     * never read as "everything is gone". A malformed non-empty list also fails
+     * closed: a partially parsed authoritative list could delete live state for
+     * the entries it failed to understand.
      */
     function sweepStaleClientState(sessions) {
       const store = localStorageOrNull()
       if (!store || !Array.isArray(sessions) || sessions.length === 0) return 0
       const live = new Set()
       for (const item of sessions) {
-        if (!item || typeof item.sessionId !== 'string') continue
+        if (!item || typeof item.sessionId !== 'string' || item.sessionId.trim() === '') return 0
         for (const form of idForms(item.sessionId)) live.add(form)
       }
       const isLive = (candidate) => Boolean(candidate && live.has(String(candidate).toLowerCase()))
