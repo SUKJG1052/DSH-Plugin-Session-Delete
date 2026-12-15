@@ -1,6 +1,6 @@
 {
   "name": "@sukjg1052/dsh-plugin-session-delete",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "在 DeepSeek Harness 界面里彻底删除会话：会话头部垃圾桶按钮与侧栏「…」菜单项，删除前需勾选风险确认。\nDelete a session from the DeepSeek Harness UI: header trash button and sidebar menu item, both behind a risk-consent dialog.",
   "type": "module",
   "license": "MIT",

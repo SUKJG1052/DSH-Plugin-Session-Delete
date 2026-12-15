@@ -66,15 +66,26 @@ An irreversible delete must **stop safely** in the worst case and report what re
 The plugin is published on GitHub only; it installs like any other GitHub plugin.
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.1
 dsh --profile <profile> --dump-config   # optional: confirm chameleon-session-delete is in the tree
 ```
 
-**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0` into "Package name or URL" → "Install" → restart DSH.
+**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.1` into "Package name or URL" → "Install" → restart DSH.
 
 **Upgrading**: in the UI, uninstall and install the new version (the install dialog says so itself: there is no automatic update yet); on the command line, run `add` again with the new version — as long as the package name is unchanged, pnpm replaces the version.
 
 Per-version changes and upgrade notes live in GitHub Releases.
+
+## Changes in v2.4.1
+
+This release is mainly an internal refactor and a hardening of failure reports. Entry points, tool names and parameters, the normal delete order, and success-report fields are unchanged.
+
+- The host half moved from one monolith to `src/index.js` plus ten native ESM modules, each with one responsibility and a one-way dependency direction. There is no build step; the entry only exports the loader contract `name`, `inject`, `apply`.
+- The client stays one classic script, but every `apply` now owns a runtime instead of sharing mutable services. A late-arriving locale or an active language switch refreshes mounted dialogs and menu observation.
+- The delete request, result validation, local cleanup, notice, refresh and next-session navigation moved out of the dialog component into a plain async flow. Target selection and local-state cleanup remain pure functions.
+- Two unused log wrappers and legacy flat sweep counters were removed, and both attachment-removal paths now share one implementation.
+- Fixed duplicate-result reports missing fields, projection-cache delete failures being swallowed or shown as absent, silent target/orphan attachment delete failures, null/undefined scheduled-task responses counted as success, misleading "nothing was deleted" text after cascade removals, and malformed live lists sweeping local state.
+- Restored the client, host and entry headless smoke suites and added contract/regression tests on Node's built-in test runner. `npm test` needs no installed dependencies.
 
 **Uninstall**
 
@@ -91,10 +102,12 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 ## Development & verification
 
-The source is two hand-written files, with no build step and no smoke tests in the repository:
+The source has no build step and no extra runtime dependencies.
 
-- `src/index.js`: the whole host half — path/id safety, session log decoding and deletion (empty vs unknown), attachment and spill cleanup, projection cache and workspace accounting, subagent and scheduled-task cascade, the delete chain, session list and residue sweep, both HTTP routes (through `connection.fetch`, so DSH applies its own Host/Origin fence and cookie/token admission; failures answer `{ ok:false, error, code, details }`), the `workbench_session_delete` / `workbench_session_gc` model tools, the read-only start probe and the concurrent-delete guard.
-- `src/client.js`: the whole client half — one classic script loaded directly by DSH (`window.__ModuleLoader__.load({ id, factory })`, with `require` providing `react` / `@deepseek-ai/dsh-client-ui-primitives`; no JSX). It holds the icon fallback, bilingual dictionaries and translator, optional services and title-candidate resolution, localStorage cleanup, the confirmation dialog, and the header button / context-menu / legacy sidebar fallback entry points.
+- `src/index.js`: the host entry. It only registers the two HTTP routes (through `connection.fetch`), the `workbench_session_delete` / `workbench_session_gc` model tools, and the read-only startup probe.
+- `src/host/` (ten native ESM modules): `core` owns the error shape and path/id rules; `logs` owns log scans and frame-by-frame decoding; `attachments` owns attachment references and GC; `spill` owns temporary output; `storage` owns the projection cache and workspace accounting; `cascade` owns tasks and subagents; `live-session` owns stopping, release and verification; `delete-session` orchestrates one-session deletion; `sessions` provides listing and the residue sweep; `presentation` only formats tool text.
+- `src/client.js`: one classic script loaded directly by DSH (`window.__ModuleLoader__.load({ id, factory })`, no JSX). Each `apply` creates its own runtime for optional services and locale subscriptions. Target resolution and local-state cleanup are pure functions; the dialog, button and menu components handle rendering and event forwarding, while the async delete flow lives in `performDelete`.
+- `test/`: `smoke-client.mjs`, `smoke-host.mjs` and `smoke-entry.mjs` are the three headless smoke suites; `characterization.test.mjs`, `contracts.test.mjs` and `regressions.test.mjs` use Node's built-in `node:test` to pin pure-helper boundaries, safety contracts and fixed defects. Run `npm test`; nothing needs installing. The `files` whitelist keeps tests out of the published package.
 
 The contract in "Safety semantics" above remains the behaviour boundary when changing the host delete chain.
 
@@ -102,7 +115,7 @@ The contract in "Safety semantics" above remains the behaviour boundary when cha
 
 | DSH version | Status |
 | --- | --- |
-| **0.3.0-rc.2** | Supported — v2.4.0 verified on Node 26.13.1: single-file sources, routes, tools, the delete chain, live-session release, stop confirmation, partial cascade reporting, the client dialog and ambiguity handling |
+| **0.3.0-rc.2** | Supported — v2.4.1 verified on Node 26.13.1: isolated DSH load, routes and deletion, served client bundle; tests cover the delete chain, live-session release, stop confirmation, partial cascade reporting, the dialog and ambiguity handling |
 | 0.3.0-rc.1 | Not supported by v2.4.x: use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
 | 0.2.2-rc.5 | Not supported by v2.4.x: on a pre-0.3 DSH use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.1 – 0.2.2-rc.4 | Not supported: the host uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
@@ -116,6 +129,7 @@ Node: `^24.22.3 || >=26.13.1` (the same range DSH 0.3 requires). Runtimes below 
 MIT — see [LICENSE](LICENSE) for the full text. This repository started from [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) and has been maintained independently against the DSH 0.2.x interfaces since v0.4.0; both the upstream and this repository's copyright notices are kept in the LICENSE file.
 
 **Development**: the v2.0.0 modular refactor (splitting `src/client/` and `src/host/`, plus the first cut of the cascade) was done by **Gemini 4 Hydrogen**; the follow-up fixes and verification (the single-file client bundle, log decoding with completeness checks, 400/404 semantics, real cascade deletion, and both smoke suites) were done by **DeepSeek V4.1 Flash**; the v2.2.0 safety work (scan-completeness accounting, stop confirmation and the concurrent-delete guard, partial-cascade reporting, ambiguity protection, and the expanded regression tests) was also done by **DeepSeek V4.1 Flash**; the v2.3.0 adaptation to DSH 0.3.0-rc.1 (runtime contract review, `contextMenus` target-kind convergence, locale `bind` compatibility, version declarations and documentation) and the v2.3.1 live-session release hardening (capability-probed detach, no unsupported fiber teardown, scheduled-task delete verification, expanded smoke tests) were also done by **DeepSeek V4.1 Flash**. Per-version details live in GitHub Releases.
+The v2.4.1 host modularisation, client runtime isolation, restored safety net and failure-report fixes were also done and verified by **DeepSeek V4.1 Flash**.
 
 [← 简体中文](README.md)
 

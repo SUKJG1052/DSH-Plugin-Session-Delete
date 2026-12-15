@@ -32,15 +32,26 @@
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.1
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.0` →「安装」→ 重启 DSH。
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.1` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
 版本变化与升级说明见 GitHub Releases。
+
+## v2.4.1 变更
+
+这一版主要是内部重构与失败报告加固；界面入口、工具名与参数、正常删除顺序和成功报告字段保持不变。
+
+- 宿主端从单个大文件拆成 `src/index.js` 加十个原生 ESM 模块，每个模块只负责一类工作，依赖单向且没有构建步骤；入口只导出 DSH 加载器需要的 `name`、`inject`、`apply`。
+- 客户端仍是单个 classic script，但每次 `apply` 拥有独立 runtime，不再让多次加载共享可写服务；locale 晚到或语言切换时，已挂载的弹窗和菜单会刷新。
+- 把删除请求、结果校验、本地清理、通知、刷新与下一会话导航从弹窗组件抽成普通异步流程，目标选择和本地状态清理保持纯函数。
+- 删除了已无调用方的日志包装、旧版平铺 sweep 计数器，并让附件 blob 删除共用一条实现。
+- 修复了重复目标报告缺字段、投影缓存删除失败被吞或显示成 absent、目标/孤儿附件删除失败被静默、定时任务返回 null/undefined 被算作成功、级联已删除后 release 失败仍说“什么都没删”、损坏的会话列表误清本地状态等可靠性问题。
+- 恢复客户端、宿主、入口三套无头冒烟测试，并新增基于 Node 内置测试运行器的契约与回归测试；`npm test` 无需安装依赖。
 
 **卸载**
 
@@ -57,16 +68,18 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 ## 开发与验证
 
-源码只有两个手写文件，没有构建步骤，也没有入库的冒烟测试：
+源码没有构建步骤，也没有额外的运行时依赖。
 
-- `src/index.js`：宿主端全部逻辑 —— 路径与 id 安全、会话日志读取与删除（区分「空 / 未知」）、附件与 spill 清理、投影缓存与工作区记账、子代理与定时任务级联、删除链路与会话列表 / 残留清扫、两个 HTTP 路由（走 `connection.fetch`，由 DSH 统一做 Host/Origin 围栏与 cookie/token 鉴权；失败返回 `{ ok:false, error, code, details }`）、`workbench_session_delete` / `workbench_session_gc` 两个模型工具、启动时的只读探测与并发删除保护。
-- `src/client.js`：客户端全部逻辑 —— DSH 直接加载的单文件 classic script（`window.__ModuleLoader__.load({ id, factory })`，`require` 取 `react` / `@deepseek-ai/dsh-client-ui-primitives`，无 JSX）。包含图标回退、中英词典与翻译、可选服务与标题候选解析、localStorage 清理、确认弹窗，以及头部按钮、上下文菜单与旧侧栏菜单回退入口。
+- `src/index.js`：宿主入口，只注册两个 HTTP 路由（走 `connection.fetch`）、`workbench_session_delete` / `workbench_session_gc` 两个模型工具和启动时的只读探测。
+- `src/host/`（10 个原生 ESM 模块）：`core` 负责错误形状、路径与 id 规则；`logs` 负责日志扫描与逐帧解码；`attachments` 负责附件引用与 GC；`spill` 负责临时输出；`storage` 负责投影缓存与工作区记账；`cascade` 负责任务与子代理；`live-session` 负责停止、释放与复查；`delete-session` 编排单会话删除；`sessions` 提供列表与残留清扫；`presentation` 只负责工具文本。
+- `src/client.js`：DSH 直接加载的单文件 classic script（`window.__ModuleLoader__.load({ id, factory })`，无 JSX）。每次 `apply` 创建独立 runtime 管理可选服务和 locale 订阅；目标解析和本地状态清理是纯函数；弹窗、按钮与菜单组件只做渲染和事件转发，异步删除流程在 `performDelete`。
+- `test/`：`smoke-client.mjs`、`smoke-host.mjs`、`smoke-entry.mjs` 是三套无头冒烟测试；`characterization.test.mjs`、`contracts.test.mjs`、`regressions.test.mjs` 用 Node 内置 `node:test` 锁定纯函数边界、安全契约与已修复缺陷。运行 `npm test` 即可，不需要安装依赖；测试由 `files` 白名单排除，不会进入发布包。
 
 ## 兼容性
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| **0.3.0-rc.2** | 支持（v2.4.0 实测：Node 26.13.1；单文件源码、路由、工具、删除链路、活会话释放、停止确认、级联部分报告、客户端弹窗与歧义选择） |
+| **0.3.0-rc.2** | 支持（v2.4.1 实测：Node 26.13.1；隔离 DSH 加载、路由与删除、客户端资源加载；测试覆盖删除链路、活会话释放、停止确认、级联部分报告、弹窗与歧义选择） |
 | 0.3.0-rc.1 | 不支持 v2.4.x：请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
 | 0.2.2-rc.5 | 不支持 v2.4.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.0 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
@@ -80,6 +93,7 @@ MIT，完整文本见 [LICENSE](LICENSE)。本仓库源自 [lsz-asd/dsh-plugin-s
 v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、日志解码与完整性扫描、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；
 v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并发删除保护、级联部分成功报告、标题歧义保护、回归测试扩展）同样由 **DeepSeek V4.1 Flash** 完成；
 v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标类别收敛、locale `bind` 兼容、版本声明与文档更新）与 v2.3.1 的活会话释放链加固（按能力探测 detach、去掉未受支持的 fiber teardown、定时任务删除结果校验、冒烟测试扩展）同样由 **DeepSeek V4.1 Flash** 完成。各版本变更细节见 GitHub Releases。
+v2.4.1 的宿主端模块化、客户端 runtime 化、安全网恢复与失败报告修复同样由 **DeepSeek V4.1 Flash** 完成并验证。
 
 [English version →](README.en.md)
 
