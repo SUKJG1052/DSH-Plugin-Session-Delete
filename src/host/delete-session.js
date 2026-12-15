@@ -251,7 +251,7 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
 
   // (d) Flush, detach, and verify the live session (and its write handle) is gone.
   const flushed = await flushSessionIfLive(ctx, sessionId)
-  const detached = detachLiveSession(ctx, sessionId)
+  const detached = detachLiveSession(ctx, sessionId, cascade)
   if (detached || live.agent.matched) await tickImmediate()
   const session = await verifySessionRelease(ctx, sessionId, detached)
   // 'not-applicable' means there is no session registry at all; everything else

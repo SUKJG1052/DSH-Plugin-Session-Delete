@@ -198,10 +198,12 @@ async function flushSessionIfLive(ctx, sessionId) {
  * `enter()` closure that removes the entry AND emits the paired disposal. A raw
  * `store.delete()` is never used as a fallback — it would drop the entry without
  * the event, leaving the write handle open so a later flush recreates the log.
- * When a live session cannot be detached at all, the delete aborts here, before
- * any byte is removed.
+ * When a live session cannot be detached at all, the delete aborts here: the
+ * target log, projection row and workspace accounting are not touched. The
+ * cascade has already run by this point, so the message states those removals
+ * instead of claiming that nothing at all was deleted.
  */
-function detachLiveSession(ctx, sessionId) {
+function detachLiveSession(ctx, sessionId, cascade = null) {
   const sessions = ctx.get('sessions')
   if (!sessions) return false
   const store = sessions.store
@@ -231,13 +233,23 @@ function detachLiveSession(ctx, sessionId) {
         failure = errorCode(error)
       }
     }
+    const childrenRemoved = cascade ? Number(cascade.childSessions) || 0 : 0
+    const tasksRemoved = cascade && cascade.schedules ? Number(cascade.schedules.deleted) || 0 : 0
+    const consequence = childrenRemoved + tasksRemoved > 0
+      ? `the target log and later cleanup were not touched (${childrenRemoved} child session(s) and ${tasksRemoved} scheduled task(s) had already been removed by the cascade)`
+      : 'nothing was deleted'
     throw new DeleteError(
       failure === null
-        ? `session ${sessionId} is live but this DSH store exposes no detach capability; nothing was deleted`
-        : `session ${sessionId} could not be detached from the live store (${failure}); nothing was deleted`,
+        ? `session ${sessionId} is live but this DSH store exposes no detach capability; ${consequence}`
+        : `session ${sessionId} could not be detached from the live store (${failure}); ${consequence}`,
       409,
       'detach-unsupported',
-      { stage: 'release', session: { present: true, detached: false, lease: 'unconfirmed' }, error: failure },
+      {
+        stage: 'release',
+        session: { present: true, detached: false, lease: 'unconfirmed' },
+        error: failure,
+        ...(cascade ? { cascade } : {}),
+      },
     )
   }
   return detached

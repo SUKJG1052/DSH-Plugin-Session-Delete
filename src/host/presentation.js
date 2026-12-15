@@ -70,11 +70,16 @@ function formatDeleteFailure(error) {
     if (typeof error.code === 'string') lines.push(`Code: ${error.code}`)
     const details = error.details
     if (details && typeof details === 'object') {
-      if (details.stage) lines.push(`Stopped at: ${details.stage} — no later step ran.`)
+      if (details.stage) lines.push(`Stopped at: ${details.stage} — later steps did not run.`)
       if (details.agent) lines.push(`Agent: matched=${details.agent.matched}, idle=${details.agent.idle}, scope=${details.agent.scope}`)
       if (details.session && details.session.lease) lines.push(`Session lease: ${details.session.lease}`)
       if (details.cascade) {
-        lines.push(`Cascade before the failure: childSessions=${details.cascade.childSessions}, schedules=${details.cascade.schedules ? details.cascade.schedules.deleted : 0}`)
+        const children = Number(details.cascade.childSessions) || 0
+        const tasks = details.cascade.schedules ? Number(details.cascade.schedules.deleted) || 0 : 0
+        const childIds = Array.isArray(details.cascade.deletedChildIds) && details.cascade.deletedChildIds.length > 0
+          ? ` (${details.cascade.deletedChildIds.join(', ')})`
+          : ''
+        lines.push(`Cascade before the failure: already removed childSessions=${children}${childIds}, schedules=${tasks}`)
       }
       if (Array.isArray(details.remaining) && details.remaining.length > 0) {
         lines.push(`Still on disk: ${details.remaining.join(', ')}`)
