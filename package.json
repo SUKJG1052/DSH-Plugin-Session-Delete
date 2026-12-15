@@ -9,7 +9,7 @@
   },
   "keywords": ["dsh-plugin"],
   "scripts": {
-    "test": "node test/smoke-client.mjs && node test/smoke-host.mjs && node test/smoke-entry.mjs && node --test test/characterization.test.mjs"
+    "test": "node test/smoke-client.mjs && node test/smoke-host.mjs && node test/smoke-entry.mjs && node --test test/characterization.test.mjs test/contracts.test.mjs"
   },
   "repository": {
     "type": "git",
