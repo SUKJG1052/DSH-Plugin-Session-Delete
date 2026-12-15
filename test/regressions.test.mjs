@@ -130,6 +130,10 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
     assert.equal(duplicate.duplicate, true)
     assert.equal(duplicate.ok, true)
     assert.deepEqual(Array.from(duplicate.warnings || []), [])
+    for (const key of ['matched', 'sessionId', 'cancelRequested', 'cancelError', 'idle', 'idleError', 'scope', 'scopeKind', 'scopeError']) {
+      assert.equal(Object.hasOwn(duplicate.agent, key), true, `duplicate.agent.${key}`)
+    }
+    assert.equal(duplicate.storage.projStatus, 'not-applicable')
 
     const text = formatDeleteReport(duplicate)
     assert.match(text, /Skipped/i)
