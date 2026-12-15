@@ -367,4 +367,26 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
     assert.equal(JSON.stringify(storage.keys().sort()), before)
     assert.equal(storage.getItem('dsh.conversation.session-dead'), 'draft')
   })
+
+  test('残留清扫读取投影缓存服务失败时标 incomplete，不把未知当作没有行', async () => {
+    await withTemporaryHome(async (home) => {
+      writeSession(home, 'some-log')
+      const ctx = {
+        get(name) {
+          if (name === 'storageDomain') return { get() { throw new Error('projection service offline') } }
+          return undefined
+        },
+      }
+      const report = await sweepOrphans(ctx, { dryRun: false })
+      assert.equal(report.incomplete, true)
+      assert.equal(report.failures.length, 1)
+      assert.deepEqual(
+        { part: report.failures[0].part, id: report.failures[0].id, error: report.failures[0].error },
+        { part: 'projcache', id: null, error: 'projection service offline' },
+      )
+      assert.deepEqual(Array.from(report.candidates.projRows), [])
+      assert.equal(report.removed.projRows, 0)
+      assert.equal(report.applied, false)
+    })
+  })
 })

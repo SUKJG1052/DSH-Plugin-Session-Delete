@@ -34,12 +34,6 @@ function projectionCache(ctx) {
   }
 }
 
-/** The projection-cache `sessions` table when it can delete, otherwise `null`. */
-function projectionTable(ctx) {
-  const { table } = projectionCache(ctx)
-  return table && typeof table.delete === 'function' ? table : null
-}
-
 /**
  * Whether the projection cache still holds a row for this session.
  *
@@ -259,7 +253,6 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
   return removed
 }
 
-export { projectionTable }
 export { projectionCache }
 export { projectionRowExists }
 export { removeProjectionRows }

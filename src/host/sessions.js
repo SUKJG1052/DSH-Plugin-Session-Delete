@@ -5,22 +5,13 @@ import fs from 'node:fs'
 import { encodeSegment, errorCode, sessionIdVariants } from './core.js'
 import { emptyProjectDirs, sessionLogScan } from './logs.js'
 import { gcOrphanAttachments } from './attachments.js'
-import { asStrings, projectionTable } from './storage.js'
+import { asStrings, projectionCache } from './storage.js'
 
 /** Lightweight `{sessionId, title, running}` list from the projection cache. */
 async function listSessions(ctx) {
   const sessions = []
   const agents = ctx.get('agents')
-  const storageDomain = ctx.get('storageDomain')
-  if (!storageDomain || typeof storageDomain.get !== 'function') return sessions
-  let table
-  try {
-    const domain = storageDomain.get('session_projcache')
-    if (!domain || typeof domain.table !== 'function') return sessions
-    table = domain.table('sessions')
-  } catch {
-    return sessions
-  }
+  const { table } = projectionCache(ctx)
   if (!table || typeof table.entries !== 'function') return sessions
   try {
     for (const [id, record] of table.entries()) {
@@ -98,9 +89,17 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
 
   const stored = new Set(scan.dirs.map((entry) => entry.name))
 
-  // Projection rows without a log. A missing table means no rows, not unknown.
-  const table = projectionTable(ctx)
-  if (table && typeof table.entries === 'function') {
+  // Projection rows without a log. An absent service/domain means no rows; a
+  // service that exists but throws is unknown and must leave the sweep incomplete.
+  const projection = projectionCache(ctx)
+  if (projection.error) {
+    report.incomplete = true
+    report.failures.push({ part: 'projcache', id: null, error: projection.error })
+  } else if (projection.table && typeof projection.table.entries !== 'function') {
+    report.incomplete = true
+    report.failures.push({ part: 'projcache', id: null, error: 'entries-unavailable' })
+  } else if (projection.table) {
+    const table = projection.table
     let rows
     try {
       rows = Array.from(table.entries())
@@ -120,7 +119,15 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
         report.failures.push({ part: 'projcache', id, error: errorCode(error) })
         continue
       }
-      const stillThere = typeof table.get === 'function' ? table.get(id) !== undefined : false
+      let stillThere = false
+      if (typeof table.get === 'function') {
+        try {
+          stillThere = table.get(id) !== undefined
+        } catch (error) {
+          report.failures.push({ part: 'projcache', id, error: errorCode(error) })
+          continue
+        }
+      }
       if (stillThere) {
         report.failures.push({ part: 'projcache', id, error: 'row-still-present' })
         continue
