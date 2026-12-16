@@ -2,6 +2,7 @@
  * Storage-state cleanup: projection cache rows and workspace accounting.
  */
 import { errorCode, sessionIdVariants } from './core.js'
+import { setImmediate as tickImmediate } from 'node:timers/promises'
 
 /**
  * Storage-state removal: the projection-cache row and the workspace accounting.
@@ -56,6 +57,63 @@ async function projectionRowExists(ctx, sessionId) {
   }
 }
 
+/** How many delete/verify slots one row gets before the result is a failure. */
+const PROJECTION_DELETE_ROUNDS = 3
+
+/**
+ * Delete one projection row and prove it is absent after the delete's queue
+ * slot. DSH's `KvTable` serializes writes on one per-domain chain and decides
+ * delete existence AT ITS SLOT, so a `get` taken before queueing is not
+ * evidence: the projection cache queues its final `put` from `session/disposed`
+ * asynchronously and `put` updates memory only after durability.
+ *
+ * Deliberately no pre-delete `get` skip: an unconditional delete queues behind
+ * every earlier `put` for the same key. The loop keeps queueing delete slots
+ * even after `get` first reports absent, so a checkpoint put that lands behind
+ * one of our deletes is awaited and removed by the next slot. Only the final
+ * `get`, after the last delete has resolved, decides success or failure.
+ *
+ * @returns `{ removed, failure }` — `removed` is true only when at least one
+ *   row existed and the final read proves it gone; `failure` is
+ *   `{ id, error } | null`.
+ */
+async function deleteProjectionRowVerified(table, key, { rounds = PROJECTION_DELETE_ROUNDS } = {}) {
+  if (typeof table.delete !== 'function') {
+    return { removed: false, failure: { id: key, error: 'delete-unavailable' } }
+  }
+  if (typeof table.get !== 'function') {
+    return { removed: false, failure: { id: key, error: 'get-unavailable' } }
+  }
+  let existed = false
+  for (let round = 0; round < rounds; round += 1) {
+    let before
+    try {
+      before = table.get(key)
+    } catch (error) {
+      return { removed: false, failure: { id: key, error: errorCode(error) } }
+    }
+    if (before !== undefined) existed = true
+    let deleted
+    try {
+      deleted = await table.delete(key)
+    } catch (error) {
+      return { removed: false, failure: { id: key, error: errorCode(error) } }
+    }
+    if (deleted === true) existed = true
+    // Give a late checkpoint continuation one event-loop turn to enqueue its
+    // put behind this delete. The next round's delete will wait behind it.
+    await tickImmediate()
+  }
+  let after
+  try {
+    after = table.get(key)
+  } catch (error) {
+    return { removed: false, failure: { id: key, error: errorCode(error) } }
+  }
+  if (after !== undefined) return { removed: false, failure: { id: key, error: 'row-still-present' } }
+  return { removed: existed, failure: null }
+}
+
 /**
  * Remove the session's projection-cache row and verify every successful delete.
  *
@@ -63,44 +121,16 @@ async function projectionRowExists(ctx, sessionId) {
  *   `removed`, `absent`, `failed`, `partial` or `unknown`. A rejection and a
  *   resolved-but-no-op delete are both failures, never "absent".
  */
-async function removeProjectionRows(ctx, sessionId) {
+async function removeProjectionRows(ctx, sessionId, options = {}) {
   const { table, error } = projectionCache(ctx)
   if (error) return { removed: false, status: 'unknown', failures: [{ id: sessionId, error }] }
   if (!table) return { removed: false, status: 'absent', failures: [] }
-  if (typeof table.delete !== 'function') {
-    return { removed: false, status: 'unknown', failures: [{ id: sessionId, error: 'delete-unavailable' }] }
-  }
   let removed = false
   const failures = []
   for (const variant of sessionIdVariants(sessionId)) {
-    if (typeof table.get === 'function') {
-      let exists
-      try {
-        exists = table.get(variant) !== undefined
-      } catch (readError) {
-        failures.push({ id: variant, error: errorCode(readError) })
-        continue
-      }
-      if (!exists) continue
-    }
-    try {
-      await table.delete(variant)
-    } catch (deleteError) {
-      failures.push({ id: variant, error: errorCode(deleteError) })
-      continue
-    }
-    if (typeof table.get === 'function') {
-      try {
-        if (table.get(variant) !== undefined) {
-          failures.push({ id: variant, error: 'row-still-present' })
-          continue
-        }
-      } catch (verifyError) {
-        failures.push({ id: variant, error: errorCode(verifyError) })
-        continue
-      }
-    }
-    removed = true
+    const outcome = await deleteProjectionRowVerified(table, variant, options)
+    if (outcome.removed) removed = true
+    if (outcome.failure) failures.push(outcome.failure)
   }
   const status = failures.length > 0 ? (removed ? 'partial' : 'failed') : (removed ? 'removed' : 'absent')
   return { removed, status, failures }
@@ -255,6 +285,7 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
 
 export { projectionCache }
 export { projectionRowExists }
+export { deleteProjectionRowVerified }
 export { removeProjectionRows }
 export { asStrings }
 export { cleanupWorkspaceAccounting }

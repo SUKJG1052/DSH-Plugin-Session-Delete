@@ -34,12 +34,15 @@ import { detachLiveSession, flushSessionIfLive, resolveLimits, stopLiveWork, ver
  *   c. cascade: delete the subagent subtree and the scheduled tasks that target
  *      the session, collecting a structured per-item report;
  *   d. flush the session, then release its runtime/persistence/store owners:
- *      detach it from `ctx.sessions` (which fires `session/disposed`, closing
- *      the persistence write handle and releasing `SessionWriteLease`), and
- *      confirm the registry no longer holds it;
+ *      detach it from `ctx.sessions` (which fires `session/disposed` and starts
+ *      the persistence writer's asynchronous close), confirm the registry no
+ *      longer holds it, then prove through the public SessionPersistence API
+ *      that `open(id, 'write')` can acquire and release the lease. A store
+ *      lookup alone is not lease evidence;
  *   e. read the session's attachment references while its log still exists;
- *   f. remove the persisted log directory, drop the projection-cache row and
- *      remove the log again (a mid-flight dispose can recreate it);
+ *   f. remove the persisted log directory, drop the projection-cache row with
+ *      queued unconditional deletes + post-delete verification (no pre-delete
+ *      get skip) and remove the log again (a mid-flight dispose can recreate it);
  *   g. verify the log is really gone — otherwise fail here, BEFORE touching the
  *      workspace accounting;
  *   h. clear the workspace accounting (ownership, pin, archive);
@@ -94,17 +97,31 @@ async function probeSession(ctx, sessionId) {
   const dirs = findSessionDirsDetailed(sessionId)
 
   let live = false
-  const sessions = ctx.get('sessions')
-  if (sessions && typeof sessions.get === 'function') {
-    for (const variant of sessionIdVariants(sessionId)) {
-      try {
-        if (sessions.get(variant) !== undefined) {
-          live = true
+  let liveState = 'absent'
+  let sessions
+  try {
+    sessions = ctx.get('sessions')
+  } catch {
+    live = null
+    liveState = 'error'
+  }
+  if (sessions) {
+    if (typeof sessions.get !== 'function') {
+      live = null
+      liveState = 'unsupported'
+    } else {
+      liveState = 'ok'
+      for (const variant of sessionIdVariants(sessionId)) {
+        try {
+          if (sessions.get(variant) !== undefined) {
+            live = true
+            break
+          }
+        } catch {
+          live = null
+          liveState = 'error'
           break
         }
-      } catch {
-        live = null
-        break
       }
     }
   }
@@ -115,7 +132,7 @@ async function probeSession(ctx, sessionId) {
   if (dirs.found.length > 0 || live === true || projection === true) exists = true
   else if (live === null || projection === null) exists = null
   else exists = false
-  return { dirs, live, projection, exists }
+  return { dirs, live, liveState, projection, exists }
 }
 
 function emptyCascade() {
@@ -147,7 +164,7 @@ function duplicateResult(sessionId) {
       scopeError: null,
     },
     jobs: { killed: 0, failed: [] },
-    session: { present: false, detached: false, lease: 'not-applicable' },
+    session: { present: false, detached: false, lease: 'not-applicable', leaseEvidence: 'not-run', attempts: 0, error: null },
     flushed: false,
     detached: false,
     cascade: emptyCascade(),
@@ -206,6 +223,18 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
       { stage: 'probe', failed: probe.dirs.failed },
     )
   }
+  if (probe.live === null) {
+    // A sessions service whose shape no longer matches 0.3.0-rc.2 or
+    // 0.3.0-rc.3 must never be read as "no live session": abort before
+    // stopping anything or touching the cascade, log, projection row or
+    // workspace accounting.
+    throw new DeleteError(
+      `cannot determine whether session ${sessionId} is live: the session registry is unreadable or unsupported`,
+      500,
+      'live-state-unknown',
+      { stage: 'probe', liveState: probe.liveState },
+    )
+  }
   if (probe.exists === false) throw new DeleteError(`session not found: ${sessionId}`, 404, 'not-found')
 
   // (b) Stop live work. A timeout here means "not stopped", so stop before any
@@ -223,14 +252,15 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
 
   // (c) Cascade: children and scheduled tasks belong to this session.
   const cascade = emptyCascade()
-  if (cascadeEnabled && visited.size < MAX_CASCADE_SESSIONS) {
+  if (cascadeEnabled) {
     const childResults = []
+    const childBudget = Math.max(0, MAX_CASCADE_SESSIONS - visited.size)
     cascade.subagents = await cleanupSubagents(ctx, sessionId, async (childId) => {
       const child = await deleteSessionCore(ctx, childId, { visited, cascade: false, limits })
       childResults.push(child)
       if (child && child.sessionId && !child.duplicate) cascade.deletedChildIds.push(child.sessionId)
       return child
-    })
+    }, { limit: childBudget })
     cascade.childSessions = cascade.subagents.deleted
     for (const failure of cascade.subagents.failed) {
       failures.push({ stage: 'subagent', id: failure.id, error: failure.error })
@@ -246,8 +276,6 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
         failures.push({ stage: `child ${failure.stage}`, id: child.sessionId, error: failure.error })
       }
     }
-  } else if (cascadeEnabled) {
-    skipped.push({ stage: 'cascade', id: sessionId, reason: 'cascade-limit' })
   }
   cascade.schedules = await cleanupSchedules(ctx, sessionId)
   for (const failure of cascade.schedules.failed) {
@@ -263,12 +291,18 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
   const flushed = await flushSessionIfLive(ctx, sessionId)
   const detached = detachLiveSession(ctx, sessionId, cascade)
   if (detached || live.agent.matched) await tickImmediate()
-  const session = await verifySessionRelease(ctx, sessionId, detached)
-  // 'not-applicable' means there is no session registry at all; everything else
-  // has to be a confirmed release, or the log may still be recreated by a writer.
+  const wasLive = probe.live === true || detached || live.agent.matched
+  const session = await verifySessionRelease(ctx, sessionId, detached, {
+    live: wasLive,
+    releaseTimeoutMs: limits.releaseTimeoutMs,
+  })
+  // 'not-applicable' means there is no persistence service / no stored artifact
+  // / the session was never live; 'released' means a public write-open probe
+  // acquired and released the lease. 'unconfirmed' and 'unknown' must abort
+  // before the log is touched, because a writer may still recreate it.
   if (session.lease !== 'released' && session.lease !== 'not-applicable') {
     throw new DeleteError(
-      `session ${sessionId} is still held by a live writer (${session.lease}); its log was not deleted`,
+      `session ${sessionId}: live-session release was not confirmed (lease ${session.lease}, evidence ${session.leaseEvidence}); its log was not deleted`,
       409,
       'session-release-unconfirmed',
       { stage: 'release', session, agent: live.agent, cascade },

@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import { encodeSegment, errorCode, sessionIdVariants } from './core.js'
 import { emptyProjectDirs, sessionLogScan } from './logs.js'
 import { gcOrphanAttachments } from './attachments.js'
-import { asStrings, projectionCache } from './storage.js'
+import { asStrings, deleteProjectionRowVerified, projectionCache } from './storage.js'
 
 /** Lightweight `{sessionId, title, running}` list from the projection cache. */
 async function listSessions(ctx) {
@@ -112,27 +112,13 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
       report.candidates.checked += 1
       if (existsOnDisk(stored, id)) continue
       report.candidates.projRows.push(id)
-      if (dryRun) continue
-      try {
-        await table.delete(id)
-      } catch (error) {
-        report.failures.push({ part: 'projcache', id, error: errorCode(error) })
-        continue
+    }
+    if (!dryRun && rows !== null) {
+      for (const id of report.candidates.projRows) {
+        const outcome = await deleteProjectionRowVerified(table, id)
+        if (outcome.removed) report.removed.projRows += 1
+        if (outcome.failure) report.failures.push({ part: 'projcache', id, error: outcome.failure.error })
       }
-      let stillThere = false
-      if (typeof table.get === 'function') {
-        try {
-          stillThere = table.get(id) !== undefined
-        } catch (error) {
-          report.failures.push({ part: 'projcache', id, error: errorCode(error) })
-          continue
-        }
-      }
-      if (stillThere) {
-        report.failures.push({ part: 'projcache', id, error: 'row-still-present' })
-        continue
-      }
-      report.removed.projRows += 1
     }
   }
 

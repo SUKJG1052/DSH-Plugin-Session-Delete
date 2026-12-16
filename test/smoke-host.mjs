@@ -130,6 +130,13 @@ function createHarness(options = {}) {
     subagentsAvailable: options.subagentsAvailable !== false,
     sessions: new Map(),
     sessionsAvailable: options.sessionsAvailable !== false,
+    persistenceAvailable: options.persistenceAvailable !== false,
+    persistenceContended: new Set(options.persistenceContended || []),
+    persistenceMissingArtifact: new Set(options.persistenceMissingArtifact || []),
+    persistenceError: options.persistenceError || null,
+    persistenceCloseError: options.persistenceCloseError || null,
+    persistenceOpens: [],
+    persistenceCloses: [],
     // How the live store exposes its detach capability: the service method
     // (0.2-era), the entry closure (0.3's real shape), or nothing at all.
     detachMode: options.detachMode || 'service',
@@ -233,6 +240,33 @@ function createHarness(options = {}) {
     },
   }
 
+  // Public SessionPersistence contract: while the detached writer is still
+  // closing, open(id, 'write') rejects with SessionAlreadyOwnedError; a
+  // successful open hands back a handle whose close releases the probe lease.
+  const namedError = (name, message) => {
+    const error = new Error(message)
+    error.name = name
+    return error
+  }
+  const sessionPersistence = {
+    open: async (id, access) => {
+      state.persistenceOpens.push({ id, access })
+      if (state.persistenceContended.has(id)) {
+        throw namedError('SessionAlreadyOwnedError', `session "${id}" is already owned by an active write handle`)
+      }
+      if (state.persistenceMissingArtifact.has(id)) {
+        throw namedError('SessionPersistenceNotFoundError', `session "${id}" not found`)
+      }
+      if (state.persistenceError) throw state.persistenceError
+      return {
+        close: async () => {
+          state.persistenceCloses.push(id)
+          if (state.persistenceCloseError) throw state.persistenceCloseError
+        },
+      }
+    },
+  }
+
   const ctx = {
     get(service) {
       if (service === 'storageDomain') {
@@ -249,6 +283,7 @@ function createHarness(options = {}) {
       if (service === 'schedule') return state.scheduleAvailable ? schedule : undefined
       if (service === 'agents') return agents
       if (service === 'sessions') return state.sessionsAvailable ? sessions : undefined
+      if (service === 'sessionPersistence') return state.persistenceAvailable ? sessionPersistence : undefined
       if (service === 'jobs') return jobs
       return undefined
     },
@@ -323,7 +358,7 @@ console.log('host delete chain')
   state.sessions.set(TARGET, { session: { id: TARGET } })
   state.descendants.set(TARGET, [
     { kind: 'child', id: CHILD, depth: 1 },
-    { kind: 'diagnostic', id: 'diag-1', depth: 1 },
+    { kind: 'diagnostic', id: 'diag-unsupported', depth: 1, reason: 'unsupported' },
   ])
   state.scheduleTasks = [
     { id: 'task-target', target: { kind: 'session', sessionId: TARGET } },
@@ -360,7 +395,7 @@ console.log('host delete chain')
   check('removes tasks naming the session', state.deletedTasks.includes('task-target') && state.deletedTasks.includes('task-child'), JSON.stringify(state.deletedTasks))
   check('keeps tasks of other sessions', !state.deletedTasks.includes('task-other'))
   check('cascade report matches', result.cascade.subagents.deleted === 1 && result.cascade.schedules.deleted === 1 && result.cascade.childSessions === 1, JSON.stringify(result.cascade))
-  check('skips the diagnostic descendant', result.cascade.subagents.skipped.some((entry) => entry.id === 'diag-1'), JSON.stringify(result.cascade.subagents))
+  check('skips the unsupported diagnostic descendant', result.cascade.subagents.skipped.some((entry) => entry.id === 'diag-unsupported' && entry.reason === 'diagnostic-unsupported'), JSON.stringify(result.cascade.subagents))
 
   const again = await expectReject(deleteSessionCore(ctx, TARGET))
   check('second delete answers 404', again?.status === 404 && again?.code === 'not-found', `status=${again?.status} code=${again?.code}`)

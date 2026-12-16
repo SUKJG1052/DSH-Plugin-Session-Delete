@@ -174,15 +174,27 @@ function decodeSessionLog(buffer) {
 /**
  * Read every log generation in one session directory.
  *
- * Returns `null` only when the directory holds no log at all (a session with no
- * content yet). A generation that could not be read in full — unreadable, or
- * above MAX_LOG_BYTES — keeps its text but marks `complete: false`.
+ * @returns `{ text, complete, sawLog, error }`. `complete: false` means the
+ *   read cannot be trusted as a complete reference set: the directory itself
+ *   could not be listed, or a log generation was unreadable, above
+ *   MAX_LOG_BYTES, or could not be decoded in full. Only `complete: true` with
+ *   `sawLog: false` proves that the directory holds no log at all.
+ *
+ * Directory listing errors used to return `null` here, the same value as a
+ * genuinely empty directory. A caller scanning OTHER sessions for attachment
+ * references then treated an unreadable session as "references nothing" and
+ * could delete a blob it still used. The result is now always an object, and
+ * every reference-scan caller checks `complete` before `sawLog`.
  */
 function readLogTextFromDir(dir) {
+  const listing = readDirDetailed(dir)
+  if (!listing.ok) {
+    return { text: '', complete: false, sawLog: false, error: listing.error }
+  }
   const chunks = []
   let complete = true
   let sawLog = false
-  for (const entry of readDirDetailed(dir).entries) {
+  for (const entry of listing.entries) {
     if (!entry.isFile() || !LOG_FILE_RE.test(entry.name)) continue
     sawLog = true
     let buffer
@@ -200,7 +212,7 @@ function readLogTextFromDir(dir) {
     chunks.push(decoded.text)
     if (!decoded.complete) complete = false
   }
-  return sawLog ? { text: chunks.join('\n'), complete } : null
+  return { text: chunks.join('\n'), complete, sawLog, error: null }
 }
 
 /**

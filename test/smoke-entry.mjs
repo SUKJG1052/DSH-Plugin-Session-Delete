@@ -134,6 +134,7 @@ if (typeof startupDisposer === 'function') startupDisposer()
 
 const deleteRoute = routes.get('/api/chameleon.session.delete')
 const listRoute = routes.get('/api/chameleon.session.list')
+check('delete route opts into streaming body mode', deleteRoute.requestBody === 'streaming', String(deleteRoute.requestBody))
 
 const post = (body) => deleteRoute.fetch(new Request('http://localhost/api/chameleon.session.delete', {
   method: 'POST',
@@ -154,11 +155,27 @@ check('missing sessionId answers 400', missingId.status === 400 && missingBody.o
 const badJson = await post('{not json')
 check('invalid JSON answers 400', badJson.status === 400, String(badJson.status))
 
-const oversized = await deleteRoute.fetch({
-  headers: { get: (name) => (String(name).toLowerCase() === 'content-length' ? String(1024 * 1024) : null) },
-  json: async () => ({ sessionId: TARGET }),
+// No Content-Length: the handler must count actual streamed bytes itself.
+const oversizedStream = new ReadableStream({
+  start(controller) {
+    controller.enqueue(new TextEncoder().encode('{"sessionId":"'))
+    controller.enqueue(new Uint8Array(70 * 1024).fill(0x61))
+    controller.enqueue(new TextEncoder().encode('"}'))
+    controller.close()
+  },
 })
-check('oversized body answers 413', oversized.status === 413, String(oversized.status))
+const oversizedRequest = new Request('http://localhost/api/chameleon.session.delete', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: oversizedStream,
+  duplex: 'half',
+})
+check('oversized fixture has no content-length', oversizedRequest.headers.get('content-length') === null, String(oversizedRequest.headers.get('content-length')))
+const oversized = await deleteRoute.fetch(oversizedRequest)
+const oversizedBody = await oversized.json().catch(() => ({}))
+check('oversized streamed body answers 413', oversized.status === 413 && oversizedBody.error === 'request body too large', `${oversized.status} ${JSON.stringify(oversizedBody)}`)
+const declaredOversized = await post({ sessionId: TARGET, padding: 'x'.repeat(70 * 1024) })
+check('oversized declared body answers 413', declaredOversized.status === 413, String(declaredOversized.status))
 
 const deleted = await post({ sessionId: TARGET })
 const deletedBody = await deleted.json()

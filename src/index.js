@@ -39,12 +39,59 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 
 const statusOf = (error) => (error instanceof DeleteError && typeof error.status === 'number' ? error.status : 500)
 
-/** Reject an oversized body before it is buffered. */
-function bodyTooLarge(request) {
+/**
+ * Read a JSON body with a real streaming byte ceiling. The delete route opts
+ * into `connection.fetch`'s `streaming` requestBody mode, so DSH's HTTP bridge
+ * hands us the raw request stream instead of first buffering it up to its own
+ * 300 MiB cap. We count actual bytes while reading and stop as soon as the
+ * 64 KiB budget is exceeded; Content-Length is only an early fast path (a
+ * missing or false header cannot bypass the counted limit).
+ *
+ * @returns `{ ok: true, value }` or `{ ok: false, status: 400 | 413, error }`.
+ */
+async function readJsonLimited(request, maxBytes) {
   const header = request.headers.get('content-length')
-  if (header === null) return false
-  const length = Number(header)
-  return Number.isFinite(length) && length > MAX_REQUEST_BYTES
+  if (header !== null) {
+    const declared = Number(header)
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, status: 413, error: 'request body too large' }
+    }
+  }
+  if (!request.body || typeof request.body.getReader !== 'function') {
+    return { ok: false, status: 400, error: 'invalid JSON body' }
+  }
+  const reader = request.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!(value instanceof Uint8Array)) {
+        try { await reader.cancel() } catch { /* stream already closed */ }
+        return { ok: false, status: 400, error: 'invalid request body' }
+      }
+      total += value.byteLength
+      if (total > maxBytes) {
+        try { await reader.cancel() } catch { /* stream already closed */ }
+        return { ok: false, status: 413, error: 'request body too large' }
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return { ok: false, status: 400, error: 'invalid request body' }
+  }
+  try {
+    const bytes = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return { ok: true, value: JSON.parse(new TextDecoder().decode(bytes)) }
+  } catch {
+    return { ok: false, status: 400, error: 'invalid JSON body' }
+  }
 }
 
 /** `{ ok:false, error, code, details }` so a caller can tell why and how far it got. */
@@ -75,16 +122,13 @@ function apply(ctx) {
     scope.connection.fetch.register({
       path: '/api/chameleon.session.delete',
       methods: ['POST'],
-      requestBody: 'buffered',
+      // Streaming mode keeps DSH's bridge from buffering the body under its
+      // 300 MiB global cap before this handler can enforce its 64 KiB limit.
+      requestBody: 'streaming',
       fetch: async (request) => {
-        if (bodyTooLarge(request)) return json({ ok: false, error: 'request body too large' }, 413)
-        let sessionId
-        try {
-          const body = await request.json()
-          sessionId = body && body.sessionId
-        } catch {
-          return json({ ok: false, error: 'invalid JSON body' }, 400)
-        }
+        const body = await readJsonLimited(request, MAX_REQUEST_BYTES)
+        if (!body.ok) return json({ ok: false, error: body.error }, body.status)
+        const sessionId = body.value && body.value.sessionId
         if (typeof sessionId !== 'string' || sessionId === '') {
           return json({ ok: false, error: 'sessionId required' }, 400)
         }

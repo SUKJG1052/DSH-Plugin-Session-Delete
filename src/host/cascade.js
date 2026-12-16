@@ -5,6 +5,13 @@
 import { errorCode, sessionIdVariants } from './core.js'
 
 /**
+ * Hard ceiling for one subagent cleanup. The orchestrator passes the remaining
+ * budget; this module also enforces the absolute ceiling so a caller cannot
+ * accidentally pass an unbounded limit.
+ */
+const MAX_CASCADE_CHILDREN = 200
+
+/**
  * Cascade cleanup: a session's subagent tree and the scheduled tasks that target
  * it.
  *
@@ -22,7 +29,7 @@ import { errorCode, sessionIdVariants } from './core.js'
 
 /** Fresh cascade report shape, so every caller renders the same fields. */
 function emptyCascadeReport() {
-  return { available: false, found: 0, deleted: 0, failed: [], skipped: [] }
+  return { available: false, found: 0, attempted: 0, deleted: 0, truncated: false, failed: [], skipped: [] }
 }
 
 /** Delete every scheduled task that names this session (it would fire into nothing). */
@@ -83,15 +90,29 @@ async function cleanupSchedules(ctx, sessionId) {
 /**
  * Delete this session's subagent subtree.
  *
- * @returns `{ available, found, deleted, failed, skipped }` — descendants found,
- *   child sessions actually removed, and one entry per item that could not be
- *   removed or was deliberately skipped (duplicate, not-a-session).
+ * @param [options.limit] maximum number of child sessions this run may touch.
+ *   It is enforced HERE, while building the child list — not only in the
+ *   recursive orchestrator, where `visited.size` is always one for the root and
+ *   would never stop the flat descendant list. Children beyond the limit are
+ *   itemised as `cascade-limit` failures so the parent cannot report `complete`.
+ *
+ * @returns `{ available, found, attempted, deleted, truncated, failed, skipped }`
+ *   — descendants found, children actually attempted, child sessions actually
+ *   removed, and one entry per item that could not be removed or was
+ *   deliberately skipped. `corrupt` and `unavailable` diagnostics describe a
+ *   branch whose descendants could not be enumerated: they are failures, never
+ *   proof that the branch has no descendants. Only `unsupported` (an unknown
+ *   child mode whose catalog was still traversed) is a skip.
  */
-async function cleanupSubagents(ctx, sessionId, deleteChild) {
+async function cleanupSubagents(ctx, sessionId, deleteChild, options = {}) {
   const report = emptyCascadeReport()
   const subagents = ctx.get('subagents')
   if (!subagents || typeof subagents.listDescendants !== 'function') return report
   report.available = true
+  const requestedLimit = Number.isFinite(options.limit) && options.limit >= 0
+    ? Math.floor(options.limit)
+    : MAX_CASCADE_CHILDREN
+  const limit = Math.min(requestedLimit, MAX_CASCADE_CHILDREN)
 
   let descendants
   try {
@@ -104,10 +125,8 @@ async function cleanupSubagents(ctx, sessionId, deleteChild) {
   const children = []
   const seen = new Set()
   for (const entry of descendants || []) {
-    if (!entry || typeof entry.id !== 'string' || entry.id === '') continue
-    // Diagnostics are not sessions; they carry no log of their own.
-    if (entry.kind === 'diagnostic') {
-      report.skipped.push({ id: entry.id, reason: 'diagnostic' })
+    if (!entry || typeof entry.id !== 'string' || entry.id === '') {
+      report.failed.push({ id: null, stage: 'list-descendants', error: 'invalid-descendant' })
       continue
     }
     if (seen.has(entry.id)) {
@@ -115,9 +134,32 @@ async function cleanupSubagents(ctx, sessionId, deleteChild) {
       continue
     }
     seen.add(entry.id)
+    // A diagnostic names a branch the traversal could not descend into. For
+    // corrupt/unavailable sessions its descendants are unknown, so skipping it
+    // would let a parent with a partially cleaned subtree still say complete.
+    if (entry.kind === 'diagnostic') {
+      const reason = typeof entry.reason === 'string' ? entry.reason : 'unknown'
+      if (reason === 'unsupported') {
+        report.skipped.push({ id: entry.id, reason: 'diagnostic-unsupported' })
+      } else {
+        report.failed.push({ id: entry.id, stage: 'diagnostic', error: `diagnostic-${reason}` })
+      }
+      continue
+    }
+    if (entry.kind !== 'child') {
+      const kind = typeof entry.kind === 'string' ? entry.kind : 'missing'
+      report.failed.push({ id: entry.id, stage: 'list-descendants', error: `unsupported-kind-${kind}` })
+      continue
+    }
+    report.found += 1
+    if (children.length >= limit) {
+      report.truncated = true
+      report.failed.push({ id: entry.id, stage: 'cascade-limit', error: 'cascade-limit' })
+      continue
+    }
     children.push(entry.id)
   }
-  report.found = children.length
+  report.attempted = children.length
 
   for (const id of children) {
     if (typeof subagents.interrupt === 'function') {

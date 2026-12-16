@@ -24,8 +24,8 @@ function sessionAttachmentHashes(sessionId) {
   const hashes = new Set()
   for (const dir of dirs.found) {
     const log = readLogTextFromDir(dir)
-    if (!log) continue
     if (!log.complete) return null
+    if (!log.sawLog) continue
     for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) hashes.add(match[1])
   }
   return hashes
@@ -47,8 +47,8 @@ function referencedAttachmentHashes(excludeNames, budgetMs) {
     if (Date.now() > deadline) return null
     if (exclude.has(entry.name)) continue
     const log = readLogTextFromDir(entry.dir)
-    if (!log) continue
     if (!log.complete) return null
+    if (!log.sawLog) continue
     for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
   }
   return referenced
@@ -239,12 +239,12 @@ function gcOrphanAttachments({ dryRun = false } = {}) {
       return report
     }
     const log = readLogTextFromDir(entry.dir)
-    if (!log) continue
     if (!log.complete) {
       report.skipped = true
       report.reason = `log not fully readable: ${entry.name}`
       return report
     }
+    if (!log.sawLog) continue
     report.scannedLogs += 1
     for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
   }

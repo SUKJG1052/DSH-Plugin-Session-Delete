@@ -156,7 +156,11 @@ describe('v2.4.1 候选缺陷回归', { concurrency: false }, () => {
 
         const result = await deleteSessionCore(projectionContext(table), target)
 
-        assert.equal(attempts, 1)
+        // Both id spellings are deleted unconditionally (no pre-delete get
+        // skip). A thrown delete stops that spelling at once; a delete that
+        // resolves but leaves the row is retried in every verification round
+        // so a late put is awaited at a later queue slot.
+        assert.equal(attempts, behavior === 'throw' ? 2 : 6)
         assert.equal(result.ok, true, '日志主删除仍可完成')
         assert.equal(result.complete, false)
         assert.equal(result.partial, true)

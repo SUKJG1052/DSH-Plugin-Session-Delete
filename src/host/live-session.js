@@ -103,7 +103,11 @@ async function stopLiveWork(ctx, sessionId, limits) {
   }
   const warnings = []
   const agents = ctx.get('agents')
-  if (!agents || typeof agents.get !== 'function') return { blocked: null, agent, jobs, warnings }
+  if (!agents) return { blocked: null, agent, jobs, warnings }
+  if (typeof agents.get !== 'function') {
+    warnings.push('agent-registry-unavailable')
+    return { blocked: 'agent-registry-unavailable', agent, jobs, warnings }
+  }
 
   let live = null
   let matchedId = null
@@ -143,8 +147,11 @@ async function stopLiveWork(ctx, sessionId, limits) {
     agent.idle = 'unavailable'
     warnings.push('whenIdle-unavailable')
   }
-  if (agent.idle === 'timeout' || agent.idle === 'error') {
-    return { blocked: agent.idle === 'timeout' ? 'agent-idle-timeout' : 'agent-idle-error', agent, jobs, warnings }
+  if (agent.idle === 'timeout' || agent.idle === 'error' || agent.idle === 'unavailable') {
+    const blocked = agent.idle === 'timeout'
+      ? 'agent-idle-timeout'
+      : agent.idle === 'error' ? 'agent-idle-error' : 'agent-idle-unavailable'
+    return { blocked, agent, jobs, warnings }
   }
 
   const disposer = pickScopeDisposer(live)
@@ -192,27 +199,69 @@ async function flushSessionIfLive(ctx, sessionId) {
 
 /**
  * Remove the session from the in-memory store so host lists stop returning it and
- * `session/disposed` fires (closing any open persistence write handle & lease).
+ * `session/disposed` fires (starting the persistence writer's asynchronous close).
  *
- * The store entry carries the only detach capability: `entry.detach()` is the
- * `enter()` closure that removes the entry AND emits the paired disposal. A raw
- * `store.delete()` is never used as a fallback — it would drop the entry without
- * the event, leaving the write handle open so a later flush recreates the log.
- * When a live session cannot be detached at all, the delete aborts here: the
- * target log, projection row and workspace accounting are not touched. The
- * cascade has already run by this point, so the message states those removals
- * instead of claiming that nothing at all was deleted.
+ * DSH 0.3.0-rc.2 and 0.3.0-rc.3 expose no public "release one live session"
+ * API to a third party: `sessions.store` and the entry's `detach` capability
+ * live on the concrete SessionStore, while the `enter()` closure is a local
+ * variable of the agent factory. This module therefore uses the private entry
+ * capability, gated by `engines.dsh` (exact allowlist: 0.3.0-rc.2 and
+ * 0.3.0-rc.3, both checked) and by shape checks here. It is NOT the deferred
+ * `enter()` closure: calling it while an append is in progress would bypass
+ * the store's deferral, which is why `stopLiveWork` must confirm idle first. A
+ * raw `store.delete()` is never used as a fallback — it would drop the entry
+ * without the `session/disposed` event, leaving the writer open so a later
+ * flush could recreate the log. When a live session cannot be detached, the
+ * delete aborts here: the target log, projection row and workspace accounting
+ * are not touched. The cascade has already run by this point, so the message
+ * states those removals instead of claiming that nothing at all was deleted.
  */
 function detachLiveSession(ctx, sessionId, cascade = null) {
   const sessions = ctx.get('sessions')
   if (!sessions) return false
+  const failDetach = (message, failure) => {
+    const childrenRemoved = cascade ? Number(cascade.childSessions) || 0 : 0
+    const tasksRemoved = cascade && cascade.schedules ? Number(cascade.schedules.deleted) || 0 : 0
+    const consequence = childrenRemoved + tasksRemoved > 0
+      ? `the target log and later cleanup were not touched (${childrenRemoved} child session(s) and ${tasksRemoved} scheduled task(s) had already been removed by the cascade)`
+      : 'nothing was deleted'
+    throw new DeleteError(
+      `${message}; ${consequence}`,
+      409,
+      'detach-unsupported',
+      {
+        stage: 'release',
+        session: { present: true, detached: false, lease: 'unconfirmed', leaseEvidence: 'not-attempted' },
+        error: failure,
+        ...(cascade ? { cascade } : {}),
+      },
+    )
+  }
   const store = sessions.store
-  if (!store || typeof store.get !== 'function') return false
+  if (!store || typeof store.get !== 'function') {
+    let liveEntry = false
+    if (typeof sessions.get === 'function') {
+      for (const variant of sessionIdVariants(sessionId)) {
+        try {
+          if (sessions.get(variant) !== undefined) liveEntry = true
+        } catch {
+          liveEntry = true
+        }
+      }
+    }
+    if (!liveEntry) return false
+    failDetach(
+      `session ${sessionId} is live but this DSH session store does not expose the 0.3.0-rc.2 / 0.3.0-rc.3 entry table`,
+      'session-store-shape-unsupported',
+    )
+  }
   const detachEntered = typeof sessions.detachEntered === 'function' ? (entry) => sessions.detachEntered(entry) : null
   let detached = false
   for (const variant of sessionIdVariants(sessionId)) {
     let entry
-    try { entry = store.get(variant) } catch { entry = undefined }
+    try { entry = store.get(variant) } catch (error) {
+      failDetach(`session ${sessionId} could not be read from the live store`, errorCode(error))
+    }
     if (entry === undefined) continue
     let failure = null
     if (typeof entry.detach === 'function') {
@@ -233,46 +282,168 @@ function detachLiveSession(ctx, sessionId, cascade = null) {
         failure = errorCode(error)
       }
     }
-    const childrenRemoved = cascade ? Number(cascade.childSessions) || 0 : 0
-    const tasksRemoved = cascade && cascade.schedules ? Number(cascade.schedules.deleted) || 0 : 0
-    const consequence = childrenRemoved + tasksRemoved > 0
-      ? `the target log and later cleanup were not touched (${childrenRemoved} child session(s) and ${tasksRemoved} scheduled task(s) had already been removed by the cascade)`
-      : 'nothing was deleted'
-    throw new DeleteError(
+    failDetach(
       failure === null
-        ? `session ${sessionId} is live but this DSH store exposes no detach capability; ${consequence}`
-        : `session ${sessionId} could not be detached from the live store (${failure}); ${consequence}`,
-      409,
-      'detach-unsupported',
-      {
-        stage: 'release',
-        session: { present: true, detached: false, lease: 'unconfirmed' },
-        error: failure,
-        ...(cascade ? { cascade } : {}),
-      },
+        ? `session ${sessionId} is live but this DSH store exposes no detach capability`
+        : `session ${sessionId} could not be detached from the live store (${failure})`,
+      failure,
     )
   }
   return detached
 }
 
+/** Time-boxed observable write-lease probe after a live session is detached. */
+const DEFAULT_RELEASE_TIMEOUT_MS = 15000
+const LEASE_PROBE_RETRY_MS = 20
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function errorNameOf(error) {
+  return error && typeof error.name === 'string' ? error.name : ''
+}
+
 /**
- * Re-read the session registry to prove the live session (and with it the writer
- * handle / `SessionWriteLease`) is really released.
+ * Prove the persistence write ownership is free through DSH's PUBLIC
+ * SessionPersistence contract, without reading the JSONL backend's private
+ * tracker. After `session/disposed`, the backend starts `writer.close()`
+ * asynchronously; until it finishes, opening the same id for `write` rejects
+ * with `SessionAlreadyOwnedError`. So:
+ *
+ *   - retry `open(id, 'write')` until it succeeds (or the deadline): success
+ *     means the previous writer/tracker claim and its kernel lease are gone;
+ *   - close the probe handle immediately. Its successful close proves the
+ *     lease we just acquired is released again;
+ *   - `SessionPersistenceNotFoundError` means there is no stored artifact and
+ *     no active writer claim left (an unmaterialized session): there is no
+ *     lease to wait for, reported as `not-applicable`, not as "released";
+ *   - any other error is unknown/unconfirmed and blocks deletion. We never
+ *     convert "could not ask" into "released".
  */
-async function verifySessionRelease(ctx, sessionId, detached) {
-  const sessions = ctx.get('sessions')
-  if (!sessions || typeof sessions.get !== 'function') {
-    return { present: false, detached, lease: 'not-applicable' }
+async function probePersistenceWriteLease(persistence, sessionId, timeoutMs) {
+  if (typeof persistence.open !== 'function') {
+    return { lease: 'unknown', leaseEvidence: 'persistence-open-unavailable', attempts: 0, error: 'open-unavailable' }
   }
-  let present = false
-  for (const variant of sessionIdVariants(sessionId)) {
-    try {
-      if (sessions.get(variant) !== undefined) present = true
-    } catch (error) {
-      return { present: null, detached, lease: 'unknown', error: errorCode(error) }
+  const deadline = Date.now() + timeoutMs
+  let attempts = 0
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      return { lease: 'unconfirmed', leaseEvidence: 'write-open-probe', attempts, error: 'session-already-owned' }
     }
+    attempts += 1
+    const opening = Promise.resolve().then(() => persistence.open(sessionId, 'write'))
+    const opened = await settleWithin(opening, remaining)
+    if (!opened.ok) {
+      if (opened.timedOut) {
+        // The rejected race does not cancel open(): if it resolves later, close
+        // that handle so a timed-out probe can never leave a lease behind.
+        void opening.then((lateHandle) => {
+          try {
+            const closing = typeof lateHandle?.close === 'function' ? lateHandle.close() : undefined
+            if (closing && typeof closing.catch === 'function') closing.catch(() => {})
+          } catch {
+            /* handle could not be closed; the backend will report any leak */
+          }
+        }, () => {})
+        return { lease: 'unconfirmed', leaseEvidence: 'write-open-probe', attempts, error: 'write-open-timeout' }
+      }
+      const name = errorNameOf(opened.error)
+      if (name === 'SessionAlreadyOwnedError') {
+        const left = deadline - Date.now()
+        if (left <= 0) {
+          return { lease: 'unconfirmed', leaseEvidence: 'write-open-probe', attempts, error: 'session-already-owned' }
+        }
+        await delay(Math.min(LEASE_PROBE_RETRY_MS, left))
+        continue
+      }
+      if (name === 'SessionPersistenceNotFoundError') {
+        return { lease: 'not-applicable', leaseEvidence: 'no-stored-artifact', attempts, error: null }
+      }
+      return { lease: 'unknown', leaseEvidence: 'write-open-probe', attempts, error: errorCode(opened.error) }
+    }
+    const handle = opened.value
+    if (!handle || typeof handle.close !== 'function') {
+      return { lease: 'unknown', leaseEvidence: 'write-open-probe', attempts, error: 'probe-handle-unclosable' }
+    }
+    const closed = await settleWithin(() => handle.close(), timeoutMs)
+    if (closed.timedOut) {
+      return { lease: 'unconfirmed', leaseEvidence: 'write-open-probe', attempts, error: 'probe-close-timeout' }
+    }
+    if (!closed.ok) {
+      return { lease: 'unconfirmed', leaseEvidence: 'write-open-probe', attempts, error: errorCode(closed.error) }
+    }
+    return { lease: 'released', leaseEvidence: 'write-open-probe', attempts, error: null }
   }
-  return { present, detached, lease: present ? 'unconfirmed' : 'released' }
+}
+
+/**
+ * Verify the live-session release in two independent layers:
+ *
+ *   1. the public session registry no longer returns the target (store removal);
+ *   2. for a session that was live, the public persistence service can open a
+ *      write handle for it and close that handle again (lease evidence).
+ *
+ * Step 1 alone only proves the store lookup is empty — it does NOT prove the
+ * asynchronously closing writer released its kernel lease. Step 2 is what the
+ * old implementation lacked. When no persistence service exists there is no
+ * writer/lease to observe, so the result is `not-applicable`, never a false
+ * `released`.
+ */
+async function verifySessionRelease(ctx, sessionId, detached, options = {}) {
+  const timeoutMs = Number.isFinite(options.releaseTimeoutMs) && options.releaseTimeoutMs >= 0
+    ? Number(options.releaseTimeoutMs)
+    : DEFAULT_RELEASE_TIMEOUT_MS
+  const live = options.live === true || detached
+  const readPresent = () => {
+    let sessions
+    try {
+      sessions = ctx.get('sessions')
+    } catch (error) {
+      return { present: null, error: errorCode(error) }
+    }
+    if (!sessions || typeof sessions.get !== 'function') return { present: false, error: null }
+    for (const variant of sessionIdVariants(sessionId)) {
+      try {
+        if (sessions.get(variant) !== undefined) return { present: true, error: null }
+      } catch (error) {
+        return { present: null, error: errorCode(error) }
+      }
+    }
+    return { present: false, error: null }
+  }
+
+  let registry = readPresent()
+  if (registry.error) {
+    return { present: null, detached, lease: 'unknown', leaseEvidence: 'store-unreadable', attempts: 0, error: registry.error }
+  }
+  if (registry.present) {
+    return { present: true, detached, lease: 'unconfirmed', leaseEvidence: 'session-still-in-store', attempts: 0, error: null }
+  }
+  if (!live) {
+    return { present: false, detached, lease: 'not-applicable', leaseEvidence: 'session-not-live', attempts: 0, error: null }
+  }
+
+  let persistence
+  try {
+    persistence = ctx.get('sessionPersistence')
+  } catch (error) {
+    return { present: false, detached, lease: 'unknown', leaseEvidence: 'persistence-unreadable', attempts: 0, error: errorCode(error) }
+  }
+  if (!persistence) {
+    return { present: false, detached, lease: 'not-applicable', leaseEvidence: 'no-persistence-service', attempts: 0, error: null }
+  }
+
+  const probe = await probePersistenceWriteLease(persistence, sessionId, timeoutMs)
+  // A concurrent resume could publish the id while the probe handle was being
+  // closed. Re-read the public registry and refuse if the session came back.
+  registry = readPresent()
+  if (registry.error) {
+    return { present: null, detached, lease: 'unknown', leaseEvidence: 'store-unreadable', attempts: probe.attempts, error: registry.error }
+  }
+  if (registry.present) {
+    return { present: true, detached, lease: 'unconfirmed', leaseEvidence: 'session-reappeared', attempts: probe.attempts, error: null }
+  }
+  return { present: false, detached, ...probe }
 }
 
 function resolveLimits(options) {
@@ -280,6 +451,7 @@ function resolveLimits(options) {
   return {
     stopTimeoutMs: asMs(options.stopTimeoutMs, DEFAULT_STOP_TIMEOUT_MS),
     disposeTimeoutMs: asMs(options.disposeTimeoutMs, DEFAULT_DISPOSE_TIMEOUT_MS),
+    releaseTimeoutMs: asMs(options.releaseTimeoutMs, DEFAULT_RELEASE_TIMEOUT_MS),
   }
 }
 

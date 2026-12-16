@@ -4,7 +4,7 @@
 
 **Delete sessions from the DeepSeek Harness UI — for real.** Archiving only hides them, and a corrupted session just won't go away. This plugin supplies the missing last step: **deletion is permanent, with no recycle bin and no undo.**
 
-Built for DSH **0.3.0-rc.2** (the web client and the desktop app alike); on 0.3.0-rc.1 use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1), on 0.2.2-rc.5 use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0), and on 0.2.1 or older use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
+Built for DSH **0.3.0-rc.2 and 0.3.0-rc.3** (the web client and the desktop app alike); on 0.3.0-rc.1 use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1), on 0.2.2-rc.5 use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0), and on 0.2.1 or older use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
 
 <img width="1800" height="1020" alt="Delete-session confirmation dialog" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -17,9 +17,11 @@ Built for DSH **0.3.0-rc.2** (the web client and the desktop app alike); on 0.3.
 
 **Confirmation dialog**: shows the session name and id, adds a warning when the session is running, and keeps the delete button disabled until **"I understand the consequences. Confirm deletion"** is ticked. Both entry points open the same dialog through one page event, so deleting from the sidebar never switches the conversation.
 
-**Delete chain**: the session log, the projection cache and the workspace accounting (ownership plus the pin and archive sets) are removed together, through the live storageDomain / workspaceRegistry services, so in-memory state and on-disk units stay consistent — a later flush cannot resurrect the session. After removing the log directory the chain **re-checks** the disk: the workspace accounting is only touched once the log is really gone (otherwise a half-deleted session drops into "Ungrouped"), and an incomplete removal is reported as an error instead of a silent success.
+**Delete chain**: the session log, the projection cache and the workspace accounting (ownership plus the pin and archive sets) are removed together. Projection rows are never skipped because a pre-delete in-memory `get` missed them: `delete` is queued unconditionally on the domain's write chain (behind the asynchronous `put` fired by detach), then re-checked and re-deleted in later verification slots; a row that still exists is reported as a failure. A live session must confirm `whenIdle`, detach from the session store, and pass a public `sessionPersistence.open(id, 'write')` probe (the probe handle is closed again immediately) before its log may be removed; without that lease evidence the delete aborts with 409 before touching the log. After removing the log directory the chain **re-checks** the disk: the workspace accounting is only touched once the log is really gone (otherwise a half-deleted session drops into "Ungrouped"), and an incomplete removal is reported as an error instead of a silent success.
 
-**Attachment cleanup**: deleting a session also reclaims the attachment blobs only it referenced — only blobs **referenced by this session alone** that have been untouched for 30 minutes are deleted; when the reference scan cannot complete (unreadable log, a single file above 64 MB, timeout) the GC is skipped entirely, so "absent from a partial scan" never counts as "unreferenced".
+**Attachment cleanup**: deleting a session also reclaims the attachment blobs only it referenced — only blobs **referenced by this session alone** that have been untouched for 30 minutes are deleted; when the reference scan cannot complete (any unreadable directory or log, a single file above 64 MB, timeout) the GC is skipped entirely, so "absent from a partial scan" never counts as "unreferenced".
+
+**Release and cascade boundaries**: a missing, timed-out or rejecting `whenIdle()`, a timed-out/rejecting `scope.dispose()` when exposed, or `unconfirmed` / `unknown` lease evidence all abort before the log, projection cache or workspace accounting is touched (409). Without a persistence service the lease is reported as `not-applicable`, never as `released`. Subagent `corrupt` / `unavailable` diagnostics are failures and make `complete: false`; one cascade handles at most 200 sessions including the root, and children beyond that budget are itemised as `cascade-limit` failures instead of reporting a clean success.
 
 **Bilingual**: all copy follows the UI language (the language setting or the browser language) and switches live.
 
@@ -40,13 +42,15 @@ An irreversible delete must **stop safely** in the worst case and report what re
 
 **No deletion until the agent is provably stopped**
 
-- "Cancel requested", "idle confirmed", "runtime scope released" and "session / write handle and `SessionWriteLease` released" are recorded separately and never stand in for each other.
-- `whenIdle()` timing out (15 s by default) or rejecting, `scope.dispose()` timing out (5 s) or rejecting, or an unconfirmed handle release **aborts first**: log, projection cache and workspace accounting stay untouched, with a distinguishable `409` status (`agent-idle-timeout` / `agent-scope-timeout` / `session-release-unconfirmed` and friends) and a reason you can retry.
+- "Cancel requested", "idle confirmed", "runtime scope released", "removed from the session store" and "write lease released" are recorded separately and never stand in for each other.
+- `whenIdle()` timing out (15 s by default), rejecting or being unavailable, `scope.dispose()` timing out (5 s) or rejecting, or unconfirmed lease evidence **aborts first**: log, projection cache and workspace accounting stay untouched, with a distinguishable `409` status (`agent-idle-timeout` / `agent-idle-unavailable` / `agent-scope-timeout` / `session-release-unconfirmed` and friends) and a reason you can retry.
+- After detach, an empty `sessions.get()` lookup is not treated as lease proof. The plugin retries the public `sessionPersistence.open(id, 'write')` (15 s by default) until the asynchronously closing writer is gone, then closes the probe handle immediately. `lease: "released"` means that probe succeeded; contended, timed-out or other errors are `unconfirmed` / `unknown` and block log, projection and accounting cleanup. A profile without a persistence service is reported as `not-applicable`, never `released`.
 - A timed-out wait never continues deleting in the background, and a per-session concurrent-delete guard answers a second request with `409 delete-in-progress`, so a retry cannot race the first attempt.
 
 **A partial cascade is reported as partial**
 
-- Subagent and scheduled-task cleanup returns a structured report: `found / deleted / failed / skipped`, with duplicates and diagnostic sessions marked skipped.
+- Subagent and scheduled-task cleanup returns a structured report: `found / attempted / deleted / truncated / failed / skipped`, with duplicates and `unsupported` diagnostics marked skipped. `corrupt` / `unavailable` diagnostics mean the branch's descendants are unknown: they are recorded as failures and make `complete: false`.
+- One cascade handles at most 200 sessions including the root. Its child list is truncated at that boundary and every unprocessed child is itemised as a `cascade-limit` failure, so a capped run never reports `complete: true`.
 - No child failure is swallowed: the parent result carries `complete: false` and lists every failure, so a partial success is never dressed up as a full one.
 - A retry only handles what is still outstanding; the report never claims that already-deleted data can be restored.
 
@@ -61,11 +65,11 @@ An irreversible delete must **stop safely** in the worst case and report what re
 The plugin is published on GitHub only; it installs like any other GitHub plugin.
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.1
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.2
 dsh --profile <profile> --dump-config   # optional: confirm chameleon-session-delete is in the tree
 ```
 
-**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.1` into "Package name or URL" → "Install" → restart DSH.
+**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.2` into "Package name or URL" → "Install" → restart DSH.
 
 **Upgrading**: in the UI, uninstall and install the new version (the install dialog says so itself: there is no automatic update yet); on the command line, run `add` again with the new version — as long as the package name is unchanged, pnpm replaces the version.
 
@@ -86,7 +90,7 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 The source has no build step and no extra runtime dependencies.
 
-- `src/index.js`: the host entry. It only registers the two HTTP routes (through `connection.fetch`) and the read-only startup probe.
+- `src/index.js`: the host entry. It only registers the two HTTP routes (through `connection.fetch`) and the read-only startup probe. The delete route uses `requestBody: 'streaming'`; the handler counts actual bytes itself and enforces the 64 KiB ceiling without trusting `Content-Length`, so DSH's bridge does not buffer up to its own 300 MiB cap first.
 - `src/host/` (nine native ESM modules): `core` owns the error shape and path/id rules; `logs` owns log scans and frame-by-frame decoding; `attachments` owns attachment references and GC; `spill` owns temporary output; `storage` owns the projection cache and workspace accounting; `cascade` owns tasks and subagents; `live-session` owns stopping, release and verification; `delete-session` orchestrates one-session deletion; `sessions` provides listing and the residue sweep.
 - `src/client.js`: one classic script loaded directly by DSH (`window.__ModuleLoader__.load({ id, factory })`, no JSX). Each `apply` creates its own runtime for optional services and locale subscriptions. Target resolution and local-state cleanup are pure functions; the dialog, button and menu components handle rendering and event forwarding, while the async delete flow lives in `performDelete`.
 
@@ -96,7 +100,8 @@ The contract in "Safety semantics" above remains the behaviour boundary when cha
 
 | DSH version | Status |
 | --- | --- |
-| **0.3.0-rc.2** | Supported — v2.4.1 verified on Node 26.13.1: isolated DSH load, routes and deletion, served client bundle; tests cover the delete chain, live-session release, stop confirmation, partial cascade reporting, the dialog and ambiguity handling |
+| **0.3.0-rc.3** | Supported — v2.4.2 checked the SessionStore private contract shared with rc.2 and reloaded in the running DSH 0.3.0-rc.3: the host entry is active, the header and overlay slots are active, and the header "Delete session" button is visible |
+| **0.3.0-rc.2** | Supported — v2.4.2 keeps compatibility after checking the shared contract; v2.4.1 was verified on Node 26.13.1: isolated DSH load, routes and deletion, served client bundle; tests cover the delete chain, live-session release and lease probe, projection-cache write timing, incomplete attachment reference scans, partial cascade reporting, the dialog and ambiguity handling |
 | 0.3.0-rc.1 | Not supported by v2.4.x: use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
 | 0.2.2-rc.5 | Not supported by v2.4.x: on a pre-0.3 DSH use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.1 – 0.2.2-rc.4 | Not supported: the host uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
@@ -105,12 +110,17 @@ The contract in "Safety semantics" above remains the behaviour boundary when cha
 
 Node: `^24.22.3 || >=26.13.1` (the same range DSH 0.3 requires). Runtimes below it lack log decompression: the plugin still deletes logs and accounting, it just **skips the attachment GC** (it never deletes on a guess).
 
+DSH 0.3.0-rc.2 and 0.3.0-rc.3 expose no public "release one live session" API to third-party plugins, so `live-session` has to use the SessionStore's private `entry.detach` (the same shape in both releases). `engines.dsh` therefore **exactly allowlists the two checked versions `0.3.0-rc.2 || 0.3.0-rc.3`**, does not automatically accept unchecked later releases, and the runtime checks service shapes first: unexpected or missing shapes fail closed with `500 live-state-unknown` / `409 detach-unsupported`. Re-check the contracts and tests before adding a newer DSH to the allowlist.
+
+**Known limitation (0.3.0-rc.2 / 0.3.0-rc.3)**: `AgentHandle` is exposed only to its creator, so a third-party plugin cannot run the full AgentLoop teardown. The plugin waits for `whenIdle`, releases the scope, closes the persistence writer and removes the session; the original Agent can still remain in the `ctx.agents` registry until the process restarts or upstream provides a public per-session release API.
+
 ## License & credits
 
 MIT — see [LICENSE](LICENSE) for the full text. This repository started from [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) and has been maintained independently against the DSH 0.2.x interfaces since v0.4.0; both the upstream and this repository's copyright notices are kept in the LICENSE file.
 
 **Development**: the v2.0.0 modular refactor (splitting `src/client/` and `src/host/`, plus the first cut of the cascade) was done by **Gemini 4 Hydrogen**; the follow-up fixes and verification (the single-file client bundle, log decoding with completeness checks, 400/404 semantics, real cascade deletion, and both smoke suites) were done by **DeepSeek V4.1 Flash**; the v2.2.0 safety work (scan-completeness accounting, stop confirmation and the concurrent-delete guard, partial-cascade reporting, ambiguity protection, and the expanded regression tests) was also done by **DeepSeek V4.1 Flash**; the v2.3.0 adaptation to DSH 0.3.0-rc.1 (runtime contract review, `contextMenus` target-kind convergence, locale `bind` compatibility, version declarations and documentation) and the v2.3.1 live-session release hardening (capability-probed detach, no unsupported fiber teardown, scheduled-task delete verification, expanded smoke tests) were also done by **DeepSeek V4.1 Flash**. Per-version details live in GitHub Releases.
 The v2.4.1 host modularisation, client runtime isolation, restored safety net and failure-report fixes were also done and verified by **DeepSeek V4.1 Flash**.
+The v2.4.2 DSH 0.3.0-rc.3 compatibility review, version-range update, regression tests and live-load verification were also done by **DeepSeek V4.1 Flash**; it also includes earlier unpublished review fixes (their implementer was not recorded).
 
 [← 简体中文](README.md)
 

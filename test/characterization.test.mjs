@@ -188,7 +188,13 @@ describe('host boundaries', { concurrency: false }, () => {
       const table = {
         entries: () => Array.from(rows.entries()),
         get: (id) => rows.get(id),
-        delete: (id) => { deleted.push(id); rows.delete(id) },
+        // KvTable.delete returns whether the row existed at its slot; repeat
+        // verification slots are silent no-ops once it is absent.
+        delete: (id) => {
+          const existed = rows.delete(id)
+          if (existed) deleted.push(id)
+          return existed
+        },
       }
       const ctx = {
         get(name) {
