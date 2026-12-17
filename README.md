@@ -4,7 +4,7 @@
 
 **在 DeepSeek Harness 界面里彻底删除会话。** 归档只是隐藏，损坏的会话又删不掉 —— 这个插件补上最后一步：删掉就是真的删掉，**没有回收站，也不能撤销**。
 
-面向 DSH **0.3.0-rc.2 与 0.3.0-rc.3**（Web 端与桌面端）；仍在 0.3.0-rc.1 的请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1)，0.2.2-rc.5 用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0)，0.2.1 及更早用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
+适配 DSH **0.3.x**（各版本的实际测试范围见下方兼容性表），Web 端与桌面端通用；`engines.dsh` 使用 `^0.3.0-rc.2`，同一 0.3.x 线上 DSH 更新不再因精确版本白名单失效。仍在 0.3.0-rc.1 的请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1)，0.2.2-rc.5 用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0)，0.2.1 及更早用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
 
 <img width="1800" height="1020" alt="删除会话确认弹窗" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -30,11 +30,11 @@
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.2
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.5.0
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.2` →「安装」→ 重启 DSH。
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.5.0` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
@@ -58,22 +58,26 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 - `src/index.js`：宿主入口，只注册两个 HTTP 路由（走 `connection.fetch`）和启动时的只读探测。
 - HTTP 删除路由使用 `requestBody: 'streaming'`，由处理函数逐块计数 64 KiB 上限，不依赖 `Content-Length`，因此 DSH bridge 不会先按自己的 300 MiB 上限整段缓冲请求体。
 - `src/host/`（9 个原生 ESM 模块）：`core` 负责错误形状、路径与 id 规则；`logs` 负责日志扫描与逐帧解码；`attachments` 负责附件引用与 GC；`spill` 负责临时输出；`storage` 负责投影缓存与工作区记账；`cascade` 负责任务与子代理；`live-session` 负责停止、释放与复查；`delete-session` 编排单会话删除；`sessions` 提供列表与残留清扫。
-- `src/client.js`：DSH 直接加载的单文件 classic script（`window.__ModuleLoader__.load({ id, factory })`，无 JSX）。每次 `apply` 创建独立 runtime 管理可选服务和 locale 订阅；目标解析和本地状态清理是纯函数；弹窗、按钮与菜单组件只做渲染和事件转发，异步删除流程在 `performDelete`。
+- `src/client.js`：DSH 直接加载的单文件 classic script（`window.__ModuleLoader__.load({ id, factory })`，无 JSX）。每次 `apply` 创建独立 runtime 管理可选服务和 locale 订阅；目标解析和本地状态清理是纯函数；弹窗、按钮与菜单组件只做渲染和事件转发，异步删除流程在 `performDelete`。宿主 `ui-primitives` 只作为可选的外观增强；模块加载失败或所需导出不是函数时，按钮、弹窗与菜单自动使用基于 React 与内置样式的本地降级实现（样式引用当前 DSH 主题变量，并带内置回退色，其中部分为系统色），不再因这一可选外观依赖加载失败而拖垮整个客户端入口。
 
 ## 兼容性
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| **0.3.0-rc.3** | 支持（v2.4.2 核对与 rc.2 共用的 SessionStore 私有契约，并在运行中的 0.3.0-rc.3 重新加载验证：宿主条目 active、头部与弹窗槽位 active、头部「删除会话」按钮可见） |
-| **0.3.0-rc.2** | 支持（v2.4.2 保留兼容并核对共用契约；v2.4.1 于 Node 26.13.1 实测：隔离 DSH 加载、路由与删除、客户端资源加载；测试覆盖删除链路、活会话释放与租约探针、投影缓存写时序、不可读目录的附件引用扫描、级联部分报告、弹窗与歧义选择） |
-| 0.3.0-rc.1 | 不支持 v2.4.x：请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
-| 0.2.2-rc.5 | 不支持 v2.4.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| **0.3.0-rc.4** | 支持（v2.5.0 在运行中的 0.3.0-rc.4 实测重新加载与操作；版本门、客户端降级与回归结果见本版 Release） |
+| **0.3.0-rc.3** | 支持（v2.4.2 实测重新加载；v2.5.0 核对共用的宿主与客户端契约并保持回归通过） |
+| **0.3.0-rc.2** | 支持（v2.4.1 实测隔离加载、路由与删除；v2.5.0 核对共用的核心契约并保持回归通过） |
+| 0.3.x 后续版本（rc.5、0.3.0 正式版及补丁） | 版本门放行（`^0.3.0-rc.2` 精确展开为 `>=0.3.0-rc.2 <0.4.0-0`）；未逐版实测。活会话删除前会核对 `sessions` registry 与 SessionStore 私有 entry 形状，无法证明可安全释放时以 `500` / `409` 拒绝 |
+| 0.3.0-rc.1 | 不支持 v2.5.x：请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
+| 0.2.2-rc.5 | 不支持 v2.5.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.0 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.1.x | 不支持：0.2.0 起 ui-primitives 图标命名与侧栏菜单槽位契约都已变更 |
 
-DSH 0.3.0-rc.2 与 0.3.0-rc.3 都没有向第三方插件公开「按会话释放运行时」的接口，`live-session` 必须使用 SessionStore 的私有 `entry.detach`（两版中均为同一形状）。`engines.dsh` 因此**只精确放行 `0.3.0-rc.2 || 0.3.0-rc.3` 这两个已核对的版本**，不自动接纳未验证的后续版本；运行时还会先核对服务形状，缺失或异常时以 `500 live-state-unknown` / `409 detach-unsupported` 拒绝，不会猜着删。升级 DSH 时需要先重新核对契约与测试，再把新版本加入放行列表。
+**为什么这次更新没有再次把插件挡在门外**：v2.4.2 把 `engines.dsh` 收窄为两个精确版本，DSH 发 rc.4 时整包即被 `incompatible-version` 拒绝。v2.5.0 恢复为 SemVer 兼容范围 `^0.3.0-rc.2`，同类 0.3.x 更新不再需要先改白名单。客户端也不再硬依赖 DSH 的私有 `ui-primitives` 模块：它仍是可用时的视觉增强，但模块加载失败或所需导出不是函数时自动降级到内置组件，slot 不会因这一可选导入失败而整块空白。若宿主仍提供同名函数却改掉其 props 或内部语义，插件无法自动识别这种静默变更。
 
-**已知限制（0.3.0-rc.2 / 0.3.0-rc.3）**：`AgentHandle` 只暴露给创建者，第三方插件无法调用完整的 AgentLoop teardown。插件会等待 `whenIdle`、释放 scope、关闭持久化 writer 并移除 session；原 Agent 仍可能留在 `ctx.agents` 注册表中，直到进程重启或上游提供公开的按会话释放接口。
+**仍不能保证永不失效的地方**：DSH 0.3.x（含 rc.2、rc.3、rc.4）仍未向第三方插件公开「按会话释放运行时」的接口，`live-session` 必须使用 SessionStore 的私有 `sessions.store` / `entry.detach`（已核对的这些版本中为同一形状）。`^0.3.0-rc.2` 只放行 0.3.x，**不会自动接纳 0.4.0 或更高版本**；即使同线未来版本仍被放行，活会话释放路径也会先核对 `sessions` registry 与 SessionStore 私有 entry 的形状：读取不到、没有 `get` 或 detach 能力时分别以 `500 live-state-unknown` / `409 detach-unsupported` 等错误拒绝，不会猜着删。更广的保证不成立：`jobs`、`subagents`、`schedule` 等可选辅助服务若缺失或形状改变，仍按原有警告 / 部分成功语义处理。若上游改掉 SessionStore 私有结构，完整删除可能退化为明确报错，需要再次适配；这比静默损坏数据或整包消失更可控，也是当前没有公开接口时能做到的安全上限。
+
+**已知限制（DSH 0.3.x）**：`AgentHandle` 只暴露给创建者，第三方插件无法调用完整的 AgentLoop teardown。插件会等待 `whenIdle`、释放 scope、关闭持久化 writer 并移除 session；原 Agent 仍可能留在 `ctx.agents` 注册表中，直到进程重启或上游提供公开的按会话释放接口。
 
 ## 许可证与致谢
 
@@ -85,6 +89,7 @@ v2.2.0 的安全与可靠性改造（扫描完整性判定、停止确认与并�
 v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标类别收敛、locale `bind` 兼容、版本声明与文档更新）与 v2.3.1 的活会话释放链加固（按能力探测 detach、去掉未受支持的 fiber teardown、定时任务删除结果校验、冒烟测试扩展）同样由 **DeepSeek V4.1 Flash** 完成。各版本变更细节见 GitHub Releases。
 v2.4.1 的宿主端模块化、客户端 runtime 化、安全网恢复与失败报告修复同样由 **DeepSeek V4.1 Flash** 完成并验证。
 v2.4.2 的 DSH 0.3.0-rc.3 兼容性核对、版本范围更新、回归测试与实际加载验证同样由 **DeepSeek V4.1 Flash** 完成；本版还纳入此前未发布的评审修复（实现者未记录）。
+v2.5.0 的根因初判、rc.3 与 rc.4 包差异核对及测试基线由 **DeepSeek V4.1 Flash** 完成；SemVer 范围恢复、客户端可选原语降级、回归测试补充、中英文文档更新、隔离实例实际删除与桌面端重新加载验证由 **DeepSeek Flash**（运行时模型路由 `deepseek-official/deepseek-flash`）完成。
 
 [English version →](README.en.md)
 

@@ -198,7 +198,7 @@ function createClientWindow(storage) {
 }
 
 /** 加载并 apply client bundle，捕获槽位供测试挂载真实弹窗组件。 */
-function mountStatefulClient({ storage, services, fetch }) {
+function mountStatefulClient({ storage, services, fetch, primitives: primitivesMode = 'present' }) {
   let registration = null
   const window = createClientWindow(storage)
   window.__ModuleLoader__ = { load(entry) { registration = entry } }
@@ -219,7 +219,11 @@ function mountStatefulClient({ storage, services, fetch }) {
   }
   const exported = registration.factory((id) => {
     if (id === 'react') return React
-    if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+    if (id === '@deepseek-ai/dsh-client-ui-primitives') {
+      if (primitivesMode === 'missing') throw new Error('module removed in this DSH release')
+      if (primitivesMode === 'renamed') return { Modal: null, MenuItemButton: 42, IconTrashOutlineRegular: 'gone' }
+      return primitives
+    }
     throw new Error(`意外 require: ${id}`)
   })
   const registered = []
@@ -262,6 +266,18 @@ function mountStatefulClient({ storage, services, fetch }) {
 
 function dialogOf(registered) {
   return registered.find((entry) => entry.descriptor.name === 'shell.overlay')
+}
+
+/** 展开浅渲染结果，便于对真实 FallbackModal 的 DOM 形状做断言。 */
+function nodesOf(node, out = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) nodesOf(child, out)
+    return out
+  }
+  if (!node || typeof node !== 'object') return out
+  out.push(node)
+  if (node.props && node.props.children !== undefined) nodesOf(node.props.children, out)
+  return out
 }
 
 describe('宿主端契约安全网', { concurrency: false }, () => {
@@ -784,4 +800,115 @@ describe('客户端契约安全网', { concurrency: false }, () => {
     }))
     assert.equal(tree()?.props?.title, 'SEAT:dialog.title')
   })
+
+  for (const [mode, label] of [['missing', '模块缺失'], ['renamed', '所需导出不是函数']]) {
+    test(`可选 UI 原语${label}时：client 仍可加载，按钮、弹窗与删除流程走本地降级实现`, async () => {
+      const snapshot = {
+        current: 'session-target',
+        ids: ['session-target', 'session-other'],
+        byId: {
+          'session-target': { title: 'Target session', running: false, retainedBy: { mainView: 1 } },
+          'session-other': { title: 'Other session', running: false, retainedBy: { mainView: 0 } },
+        },
+      }
+      const makeServices = () => ({
+        sessions: { list: { getSnapshot: () => snapshot }, refresh() { return Promise.resolve() } },
+        contextMenus: { register() { return () => {} }, notify() {} },
+      })
+      const storage = createMemoryStorage({ 'dsh.conversation.session-target': '草稿' })
+      const headerHarness = mountStatefulClient({
+        storage: createMemoryStorage(),
+        services: makeServices(),
+        fetch: () => Promise.reject(new Error('头部渲染不应发起网络请求')),
+        primitives: mode,
+      })
+      const header = headerHarness.registered.find((entry) => entry.descriptor.name === 'conversation.session.header.actions')
+      assert.ok(header, '即使私有 UI 原语不可用，也应注册会话头部按钮')
+      const headerTree = headerHarness.mount(header.component, { sessionId: 'session-target' })()
+      assert.equal(headerTree?.type, 'button')
+      assert.equal(headerTree?.props?.['aria-label'], '删除会话')
+      const fallbackIcon = headerTree?.props?.children
+      assert.equal(typeof fallbackIcon?.type, 'function', '应退回内置垃圾桶图标组件')
+      assert.equal(fallbackIcon.type(fallbackIcon.props)?.type, 'svg')
+
+      const calls = []
+      const fetch = (url, init) => {
+        calls.push({ url, init })
+        if (url.endsWith('chameleon.session.delete')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, complete: true }) })
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, sessions: [] }) })
+      }
+      const { window, registered, mount } = mountStatefulClient({
+        storage,
+        services: makeServices(),
+        fetch,
+        primitives: mode,
+      })
+      const dialog = dialogOf(registered)
+      const portalCalls = []
+      function TestDocumentPortal({ children }) {
+        portalCalls.push('render')
+        return children === undefined ? null : children
+      }
+      function useTestDocumentPortal() {
+        portalCalls.push('hook')
+        return TestDocumentPortal
+      }
+      const tree = mount(dialog.component, { useDocumentPortal: useTestDocumentPortal })
+      window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
+        detail: { sessionId: 'session-target', title: 'Target session', running: false },
+      }))
+      const opened = tree()
+      assert.ok(portalCalls.includes('hook'), '降级弹窗必须采用 shell.overlay 提供的文档级 portal')
+      assert.ok(portalCalls.includes('render'), '弹窗内容应经文档级 portal 渲染，避免困在低层 stacking context')
+      assert.equal(opened?.type, 'div')
+      assert.equal(opened?.props?.['data-session-delete-fallback'], 'modal')
+      const dialogNode = nodesOf(opened).find((node) => node.props?.role === 'dialog')
+      assert.ok(dialogNode, '应渲染带 role=dialog 的本地弹窗')
+      assert.equal(dialogNode.props['aria-modal'], 'true')
+      assert.equal(dialogNode.props['aria-label'], '删除会话')
+      assert.match(JSON.stringify(opened), /session-target/)
+      assert.match(JSON.stringify(opened), /我已了解后果/)
+
+      const checkbox = nodesOf(opened).find((node) => node.type === 'input' && node.props?.type === 'checkbox')
+      assert.ok(checkbox, '本地弹窗应保留风险确认勾选框')
+      checkbox.props.onChange({ target: { checked: true } })
+      const confirm = nodesOf(tree()).find((node) => node.type === 'button' && node.props?.children === '删除')
+      assert.ok(confirm, '本地弹窗应保留删除按钮')
+      assert.equal(confirm.props.disabled, false, '勾选确认后才能继续')
+      confirm.props.onClick()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      const posted = calls.filter((call) => call.url.endsWith('chameleon.session.delete'))
+      assert.equal(posted.length, 1)
+      assert.equal(posted[0].init.body, JSON.stringify({ sessionId: 'session-target' }))
+      assert.equal(storage.getItem('dsh.conversation.session-target'), null)
+      assert.equal(tree(), null, '删除成功后本地弹窗应关闭')
+
+      // 无 contextMenus 时的旧侧栏条目是另一个降级入口，也必须可挂载并发出同一个页面事件。
+      const legacyServices = makeServices()
+      delete legacyServices.contextMenus
+      const legacyHarness = mountStatefulClient({
+        storage: createMemoryStorage(),
+        services: legacyServices,
+        fetch,
+        primitives: mode,
+      })
+      const legacyEvents = []
+      legacyHarness.window.addEventListener('chameleon:delete-session', (event) => { legacyEvents.push(event.detail) })
+      const legacy = legacyHarness.registered.find((entry) => entry.descriptor.name === 'sidebar.workspaces.session.menu.item')
+      assert.ok(legacy, '无 contextMenus 时仍应注册旧侧栏菜单项')
+      const menuTree = legacyHarness.mount(legacy.component, {
+        sessionId: 'session-legacy',
+        displayTitle: 'Legacy session',
+      })()
+      assert.equal(menuTree?.type, 'button')
+      assert.equal(menuTree?.props?.role, 'menuitem')
+      assert.match(JSON.stringify(menuTree?.props?.children), /删除会话/)
+      menuTree.props.onClick()
+      assert.equal(legacyEvents.length, 1)
+      assert.equal(legacyEvents[0].sessionId, 'session-legacy')
+    })
+  }
 })

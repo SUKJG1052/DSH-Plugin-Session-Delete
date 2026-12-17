@@ -78,7 +78,7 @@ async function expectReject(promise) {
   }
 }
 
-/** One live session with the shared 0.3.0-rc.2 / 0.3.0-rc.3 store shape and a public persistence stub. */
+/** One live session with the DSH 0.3 store shape (rc.2 through rc.4) and a public persistence stub. */
 function createLiveContext(home, target, options = {}) {
   const state = {
     sessions: new Map([[target, { session: { id: target } }]]),
@@ -603,13 +603,14 @@ describe('评审修复回归：活会话释放与租约证据', { concurrency: f
 })
 
 describe('评审修复回归：运行时形状与版本断言', { concurrency: false }, () => {
-  test('package.json 精确声明同时核对过的 DSH 私有契约版本 0.3.0-rc.2 与 0.3.0-rc.3', () => {
+  test('package.json 的 engines.dsh 使用覆盖 0.3.x 的向前兼容范围，不再写死精确版本', () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-    assert.equal(pkg.engines?.dsh, '0.3.0-rc.2 || 0.3.0-rc.3')
-    assert.deepEqual(
-      pkg.engines.dsh.split('||').map((version) => version.trim()),
-      ['0.3.0-rc.2', '0.3.0-rc.3'],
-    )
+    // SemVer caret on a pre-1.0 minor: >=0.3.0-rc.2 <0.4.0-0. This admits rc.3,
+    // rc.4, later 0.3.x prereleases and the stable 0.3 line without admitting
+    // a new minor. The runtime shape checks in live-session remain the safety
+    // boundary for the one private capability the feature needs.
+    assert.equal(pkg.engines?.dsh, '^0.3.0-rc.2')
+    assert.doesNotMatch(pkg.engines.dsh, /\|\|/)
   })
 
   test('sessions 服务存在但缺少 get：在删除前报 live-state-unknown', async () => {

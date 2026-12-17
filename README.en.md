@@ -4,7 +4,7 @@
 
 **Delete sessions from the DeepSeek Harness UI — for real.** Archiving only hides them, and a corrupted session just won't go away. This plugin supplies the missing last step: **deletion is permanent, with no recycle bin and no undo.**
 
-Built for DSH **0.3.0-rc.2 and 0.3.0-rc.3** (the web client and the desktop app alike); on 0.3.0-rc.1 use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1), on 0.2.2-rc.5 use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0), and on 0.2.1 or older use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
+Built for DSH **0.3.x** (see the compatibility table below for what was actually tested on each release) on the web client and the desktop app. `engines.dsh` is `^0.3.0-rc.2`, so updates within the 0.3.x line no longer fail on an exact version allowlist. On 0.3.0-rc.1 use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1), on 0.2.2-rc.5 use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0), and on 0.2.1 or older use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7).
 
 <img width="1800" height="1020" alt="Delete-session confirmation dialog" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -65,11 +65,11 @@ An irreversible delete must **stop safely** in the worst case and report what re
 The plugin is published on GitHub only; it installs like any other GitHub plugin.
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.2
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.5.0
 dsh --profile <profile> --dump-config   # optional: confirm chameleon-session-delete is in the tree
 ```
 
-**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.4.2` into "Package name or URL" → "Install" → restart DSH.
+**Install from the UI**: Sidebar → "Plugins" page → "Add plugin" → paste `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.5.0` into "Package name or URL" → "Install" → restart DSH.
 
 **Upgrading**: in the UI, uninstall and install the new version (the install dialog says so itself: there is no automatic update yet); on the command line, run `add` again with the new version — as long as the package name is unchanged, pnpm replaces the version.
 
@@ -92,7 +92,7 @@ The source has no build step and no extra runtime dependencies.
 
 - `src/index.js`: the host entry. It only registers the two HTTP routes (through `connection.fetch`) and the read-only startup probe. The delete route uses `requestBody: 'streaming'`; the handler counts actual bytes itself and enforces the 64 KiB ceiling without trusting `Content-Length`, so DSH's bridge does not buffer up to its own 300 MiB cap first.
 - `src/host/` (nine native ESM modules): `core` owns the error shape and path/id rules; `logs` owns log scans and frame-by-frame decoding; `attachments` owns attachment references and GC; `spill` owns temporary output; `storage` owns the projection cache and workspace accounting; `cascade` owns tasks and subagents; `live-session` owns stopping, release and verification; `delete-session` orchestrates one-session deletion; `sessions` provides listing and the residue sweep.
-- `src/client.js`: one classic script loaded directly by DSH (`window.__ModuleLoader__.load({ id, factory })`, no JSX). Each `apply` creates its own runtime for optional services and locale subscriptions. Target resolution and local-state cleanup are pure functions; the dialog, button and menu components handle rendering and event forwarding, while the async delete flow lives in `performDelete`.
+- `src/client.js`: one classic script loaded directly by DSH (`window.__ModuleLoader__.load({ id, factory })`, no JSX). Each `apply` creates its own runtime for optional services and locale subscriptions. Target resolution and local-state cleanup are pure functions; the dialog, button and menu components handle rendering and event forwarding, while the async delete flow lives in `performDelete`. Host `ui-primitives` is only an optional visual enhancement: when the module fails to load or a required export is not a function, the button, dialog and menu use local fallbacks built from React and inline styles (referencing current DSH theme variables with built-in fallback colors, some of them system colors), so this optional UI dependency can no longer take down the whole client entry at load time.
 
 The contract in "Safety semantics" above remains the behaviour boundary when changing the host delete chain.
 
@@ -100,19 +100,23 @@ The contract in "Safety semantics" above remains the behaviour boundary when cha
 
 | DSH version | Status |
 | --- | --- |
-| **0.3.0-rc.3** | Supported — v2.4.2 checked the SessionStore private contract shared with rc.2 and reloaded in the running DSH 0.3.0-rc.3: the host entry is active, the header and overlay slots are active, and the header "Delete session" button is visible |
-| **0.3.0-rc.2** | Supported — v2.4.2 keeps compatibility after checking the shared contract; v2.4.1 was verified on Node 26.13.1: isolated DSH load, routes and deletion, served client bundle; tests cover the delete chain, live-session release and lease probe, projection-cache write timing, incomplete attachment reference scans, partial cascade reporting, the dialog and ambiguity handling |
-| 0.3.0-rc.1 | Not supported by v2.4.x: use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
-| 0.2.2-rc.5 | Not supported by v2.4.x: on a pre-0.3 DSH use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| **0.3.0-rc.4** | Supported — v2.5.0 reloaded and exercised it on the running 0.3.0-rc.4 installation; see this release's GitHub Release for the version gate, fallback and regression evidence |
+| **0.3.0-rc.3** | Supported — v2.4.2 reloaded it in the running app; v2.5.0 rechecked the shared host and client contracts and keeps the regressions green |
+| **0.3.0-rc.2** | Supported — v2.4.1 verified isolated load, routes and deletion; v2.5.0 rechecked the shared core contracts and keeps the regressions green |
+| Later 0.3.x versions (rc.5, stable 0.3.0 and patches) | Admitted by the version gate (`^0.3.0-rc.2`, exactly `>=0.3.0-rc.2 <0.4.0-0`); not individually tested. Before deleting a live session, the plugin checks the `sessions` registry and the private SessionStore entry shape and refuses with `500` / `409` when it cannot prove release is safe |
+| 0.3.0-rc.1 | Not supported by v2.5.x: use [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
+| 0.2.2-rc.5 | Not supported by v2.5.x: on a pre-0.3 DSH use [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.1 – 0.2.2-rc.4 | Not supported: the host uses `connection.fetch` and the `subagents` / `schedule` services; use [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.2.0-rc.x | Not supported, same reason; use v1.0.7 |
 | 0.1.x | Not supported: since 0.2.0 the ui-primitives icon naming and the sidebar menu slot contract both changed |
 
 Node: `^24.22.3 || >=26.13.1` (the same range DSH 0.3 requires). Runtimes below it lack log decompression: the plugin still deletes logs and accounting, it just **skips the attachment GC** (it never deletes on a guess).
 
-DSH 0.3.0-rc.2 and 0.3.0-rc.3 expose no public "release one live session" API to third-party plugins, so `live-session` has to use the SessionStore's private `entry.detach` (the same shape in both releases). `engines.dsh` therefore **exactly allowlists the two checked versions `0.3.0-rc.2 || 0.3.0-rc.3`**, does not automatically accept unchecked later releases, and the runtime checks service shapes first: unexpected or missing shapes fail closed with `500 live-state-unknown` / `409 detach-unsupported`. Re-check the contracts and tests before adding a newer DSH to the allowlist.
+**Why this update no longer locks the plugin out**: v2.4.2 narrowed `engines.dsh` to two exact versions, so DSH rejected the entire bundle with `incompatible-version` when rc.4 shipped. v2.5.0 restores the SemVer compatibility range `^0.3.0-rc.2`, so similar updates within the 0.3.x line no longer require editing an allowlist first. The client also no longer treats DSH's private `ui-primitives` module as a hard dependency: it remains a visual enhancement when available, but if the module fails to load or a required export is not a function, the built-in components take over, so this optional import failure cannot blank the slot. A silently changed same-named function with different props or semantics cannot be detected this way.
 
-**Known limitation (0.3.0-rc.2 / 0.3.0-rc.3)**: `AgentHandle` is exposed only to its creator, so a third-party plugin cannot run the full AgentLoop teardown. The plugin waits for `whenIdle`, releases the scope, closes the persistence writer and removes the session; the original Agent can still remain in the `ctx.agents` registry until the process restarts or upstream provides a public per-session release API.
+**What still cannot be guaranteed**: DSH 0.3.x (including rc.2, rc.3 and rc.4) still exposes no public "release one live session" API to third-party plugins, so `live-session` has to use the SessionStore's private `sessions.store` / `entry.detach` (the same shape in all these checked releases). `^0.3.0-rc.2` admits only 0.3.x and does **not** automatically accept 0.4.0 or newer. Even within the admitted range, the live-session release path checks the `sessions` registry and the private SessionStore entry first: an unreadable registry, missing `get`, or missing detach capability is refused with `500 live-state-unknown` / `409 detach-unsupported` and similar errors instead of guessing. The broader claim does not hold: optional helper services such as `jobs`, `subagents` and `schedule` keep their existing warning / partial-success semantics when missing or changed. If upstream changes that private structure, full deletion can degrade to an explicit error until the plugin is adapted again; that is safer than silently corrupting data or making the whole plugin disappear, and it is the safety ceiling while no public API exists.
+
+**Known limitation (DSH 0.3.x)**: `AgentHandle` is exposed only to its creator, so a third-party plugin cannot run the full AgentLoop teardown. The plugin waits for `whenIdle`, releases the scope, closes the persistence writer and removes the session; the original Agent can still remain in the `ctx.agents` registry until the process restarts or upstream provides a public per-session release API.
 
 ## License & credits
 
@@ -121,6 +125,7 @@ MIT — see [LICENSE](LICENSE) for the full text. This repository started from [
 **Development**: the v2.0.0 modular refactor (splitting `src/client/` and `src/host/`, plus the first cut of the cascade) was done by **Gemini 4 Hydrogen**; the follow-up fixes and verification (the single-file client bundle, log decoding with completeness checks, 400/404 semantics, real cascade deletion, and both smoke suites) were done by **DeepSeek V4.1 Flash**; the v2.2.0 safety work (scan-completeness accounting, stop confirmation and the concurrent-delete guard, partial-cascade reporting, ambiguity protection, and the expanded regression tests) was also done by **DeepSeek V4.1 Flash**; the v2.3.0 adaptation to DSH 0.3.0-rc.1 (runtime contract review, `contextMenus` target-kind convergence, locale `bind` compatibility, version declarations and documentation) and the v2.3.1 live-session release hardening (capability-probed detach, no unsupported fiber teardown, scheduled-task delete verification, expanded smoke tests) were also done by **DeepSeek V4.1 Flash**. Per-version details live in GitHub Releases.
 The v2.4.1 host modularisation, client runtime isolation, restored safety net and failure-report fixes were also done and verified by **DeepSeek V4.1 Flash**.
 The v2.4.2 DSH 0.3.0-rc.3 compatibility review, version-range update, regression tests and live-load verification were also done by **DeepSeek V4.1 Flash**; it also includes earlier unpublished review fixes (their implementer was not recorded).
+For v2.5.0, the initial root-cause diagnosis, rc.3-versus-rc.4 package diff and test baseline were done by **DeepSeek V4.1 Flash**; the SemVer range restoration, optional-client-primitives fallback, added regressions, bilingual documentation, real deletion in an isolated instance and desktop reload verification were done by **DeepSeek Flash** (runtime model route `deepseek-official/deepseek-flash`).
 
 [← 简体中文](README.md)
 

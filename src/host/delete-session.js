@@ -224,8 +224,8 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
     )
   }
   if (probe.live === null) {
-    // A sessions service whose shape no longer matches 0.3.0-rc.2 or
-    // 0.3.0-rc.3 must never be read as "no live session": abort before
+    // A sessions service whose shape no longer matches DSH 0.3 must never be
+    // read as "no live session": abort before
     // stopping anything or touching the cascade, log, projection row or
     // workspace accounting.
     throw new DeleteError(

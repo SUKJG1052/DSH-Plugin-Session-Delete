@@ -353,6 +353,8 @@ window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', {
 const rendered = tree()
 check('dialog opens on the event', rendered && rendered.type === 'Modal', rendered && rendered.type)
 check('dialog shows the localized title', rendered?.props?.title === '删除会话', rendered?.props?.title)
+check('dialog body owns the description once', rendered?.props?.description === undefined
+  && (JSON.stringify(rendered?.props?.children || []).split('将永久删除该会话').length - 1) === 1)
 check('dialog carries the session id', JSON.stringify(rendered?.props?.children)?.includes('session-target'))
 
 const footer = rendered?.props?.footer || []

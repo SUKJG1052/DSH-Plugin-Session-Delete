@@ -2,8 +2,9 @@
  * dsh-plugin-session-delete — client half (single classic script).
  *
  * DSH loads this file directly as one classic script: the factory below
- * receives `require` (react + @deepseek-ai/dsh-client-ui-primitives) and returns
- * the plugin's exports (`apply`, `inject`, `__test`). No build step, no JSX.
+ * receives `require` (react, plus the optional host UI primitives when present)
+ * and returns the plugin's exports (`apply`, `inject`, `__test`). No build step,
+ * no JSX.
  *
  * Sections, top to bottom:
  *   1. Constants and icon components
@@ -20,15 +21,27 @@ window.__ModuleLoader__.load({
     'use strict'
 
     const React = require('react')
-    const { useState, useEffect, useCallback } = React
+    const { useState, useEffect, useCallback, useRef } = React
     const h = React.createElement
-    const {
-      Modal,
-      MenuItemButton,
-      IconTrashOutlineRegular,
-      IconTrashOutlineMedium,
-      IconTrashOutline16,
-    } = require('@deepseek-ai/dsh-client-ui-primitives')
+
+    /**
+     * DSH's private `ui-primitives` package is a visual enhancement here, never
+     * a load-time requirement. It is not a public third-party plugin contract:
+     * a renamed export or a changed package entry must leave the delete UI
+     * usable, not blank the slot or abort this client bundle at factory load.
+     * The local fallbacks below use React and inline styles: current DSH theme
+     * variables where available, with built-in fallback colors otherwise.
+     */
+    function optionalHostPrimitives() {
+      try {
+        const loaded = require('@deepseek-ai/dsh-client-ui-primitives')
+        return loaded && (typeof loaded === 'object' || typeof loaded === 'function') ? loaded : {}
+      } catch {
+        return {}
+      }
+    }
+
+    const hostPrimitives = optionalHostPrimitives()
 
     // ============================================================================
     // 1. Constants, icons
@@ -81,7 +94,176 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const TrashIcon = IconTrashOutlineRegular || IconTrashOutlineMedium || IconTrashOutline16 || InlineTrashIcon
+    const hostTrashIcon = [
+      hostPrimitives.IconTrashOutlineRegular,
+      hostPrimitives.IconTrashOutlineMedium,
+      hostPrimitives.IconTrashOutline16,
+    ].find((candidate) => typeof candidate === 'function')
+    const TrashIcon = hostTrashIcon || InlineTrashIcon
+
+    /**
+     * Self-contained modal used when the optional host primitive is absent or
+     * no longer a component. `shell.overlay` already lives at the application
+     * root, so this needs no portal dependency. It keeps the same modal semantics
+     * (dialog role, Escape, backdrop dismissal, focus return) with local styles.
+     */
+    const fallbackOverlayStyle = {
+      position: 'fixed',
+      inset: 0,
+      zIndex: 1000,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '24px',
+      boxSizing: 'border-box',
+      background: 'var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.45))',
+    }
+
+    const fallbackDialogStyle = {
+      boxSizing: 'border-box',
+      width: 'min(420px, 100%)',
+      maxHeight: 'calc(100vh - 48px)',
+      overflow: 'auto',
+      borderRadius: 'var(--dsw-radius-panel, 16px)',
+      background: 'var(--dsw-alias-bg-layer-2, Canvas)',
+      color: 'var(--dsw-alias-label-primary, CanvasText)',
+      boxShadow: 'var(--dsw-elevation-prominent, 0 12px 40px rgba(0, 0, 0, 0.28))',
+      outline: 'none',
+      fontFamily: 'inherit',
+    }
+
+    const fallbackCloseStyle = {
+      flex: 'none',
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      width: 28,
+      height: 28,
+      padding: 0,
+      border: 'none',
+      borderRadius: 'var(--dsw-radius-sm, 6px)',
+      background: 'transparent',
+      color: 'var(--dsw-alias-label-secondary, #8a8a8e)',
+      cursor: 'pointer',
+      fontSize: 20,
+      lineHeight: 1,
+    }
+
+    /**
+     * The shell.overlay slot's `useDocumentPortal` standard prop returns the
+     * host's document-level portal component. It is required here because the
+     * overlay slot itself sits in a lower stacking context than an open drawer:
+     * a fixed child alone would still be painted behind the drawer mask. The
+     * identity default keeps the component mountable outside the DSH renderer.
+     */
+    function IdentityPortal({ children }) {
+      return children === undefined ? null : children
+    }
+
+    function defaultDocumentPortalHook() {
+      return IdentityPortal
+    }
+
+    function FallbackModal({ open, onClose, title, closeLabel, children, footer, useDocumentPortal = defaultDocumentPortalHook }) {
+      const dialog = useRef(null)
+      const closeRef = useRef(onClose)
+      closeRef.current = onClose
+      const Portal = useDocumentPortal()
+
+      useEffect(() => {
+        if (!open || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+        const previousFocus = document.activeElement
+        const node = dialog.current
+        if (node && typeof node.focus === 'function') node.focus()
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            closeRef.current()
+            return
+          }
+          if (event.key !== 'Tab' || !node || typeof node.querySelectorAll !== 'function') return
+          const focusable = Array.from(node.querySelectorAll(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          )).filter((element) => element !== node)
+          if (focusable.length === 0) {
+            event.preventDefault()
+            if (typeof node.focus === 'function') node.focus()
+            return
+          }
+          const first = focusable[0]
+          const last = focusable[focusable.length - 1]
+          if (event.shiftKey && (document.activeElement === first || document.activeElement === node)) {
+            event.preventDefault()
+            last.focus()
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault()
+            first.focus()
+          }
+        }
+        document.addEventListener('keydown', onKeyDown)
+        return () => {
+          document.removeEventListener('keydown', onKeyDown)
+          if (previousFocus && typeof previousFocus.focus === 'function') previousFocus.focus()
+        }
+      }, [open])
+
+      if (!open) return null
+      const content = h('div', {
+        style: fallbackOverlayStyle,
+        'data-session-delete-fallback': 'modal',
+        onMouseDown: (event) => {
+          if (event && event.target === event.currentTarget) closeRef.current()
+        },
+      },
+      h('div', {
+        ref: dialog,
+        tabIndex: -1,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': title,
+        style: fallbackDialogStyle,
+      },
+      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '22px 24px 12px' } },
+        h('h2', { style: { margin: 0, fontSize: 16, lineHeight: '24px', fontWeight: 500 } }, title),
+        h('button', {
+          type: 'button',
+          'aria-label': closeLabel,
+          onClick: () => closeRef.current(),
+          style: fallbackCloseStyle,
+        }, '×')),
+      h('div', { style: { display: 'flex', flexDirection: 'column', minWidth: 0, padding: '0 24px' } }, children),
+      footer === undefined ? null : h('div', {
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, padding: '20px 24px 24px' },
+      }, footer)))
+      return h(Portal, null, content)
+    }
+
+    /** Local menu row used by the legacy sidebar slot when the optional primitive is unavailable. */
+    function FallbackMenuItemButton({ icon, danger, separatorBefore, onSelect, children }) {
+      return h('button', {
+        type: 'button',
+        role: 'menuitem',
+        onClick: () => { if (typeof onSelect === 'function') onSelect() },
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          width: '100%',
+          boxSizing: 'border-box',
+          padding: '8px 12px',
+          border: 'none',
+          borderTop: separatorBefore ? '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3))' : 'none',
+          background: 'transparent',
+          color: danger ? 'var(--dsw-alias-state-error-primary, #e5484d)' : 'var(--dsw-alias-label-primary, inherit)',
+          font: 'inherit',
+          textAlign: 'left',
+          cursor: 'pointer',
+        },
+      }, icon, h('span', null, children))
+    }
+
+    const Modal = typeof hostPrimitives.Modal === 'function' ? hostPrimitives.Modal : FallbackModal
+    const MenuItemButton = typeof hostPrimitives.MenuItemButton === 'function' ? hostPrimitives.MenuItemButton : FallbackMenuItemButton
 
     /** Wrapper for `contextMenu.icon` slot (receives `{ icon }` owner props). */
     function ContextMenuTrashIcon() {
@@ -1176,7 +1358,11 @@ window.__ModuleLoader__.load({
           onClose: close,
           title: t('dialog.title'),
           closeLabel: t('dialog.cancel'),
-          description,
+          // The body below renders the description once. The host Modal's
+          // separate `description` prop would render a second copy.
+          useDocumentPortal: (props && typeof props.useDocumentPortal === 'function')
+            ? props.useDocumentPortal
+            : undefined,
           footer: [
             h('button', {
               key: 'cancel',
@@ -1236,7 +1422,7 @@ window.__ModuleLoader__.load({
     }
 
     function dispatchDeleteEvent(sessionId, title, running) {
-      window.dispatchEvent(new CustomEvent(EVENT, {
+      window.dispatchEvent(new window.CustomEvent(EVENT, {
         detail: {
           sessionId,
           title: title || null,

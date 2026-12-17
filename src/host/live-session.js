@@ -201,12 +201,14 @@ async function flushSessionIfLive(ctx, sessionId) {
  * Remove the session from the in-memory store so host lists stop returning it and
  * `session/disposed` fires (starting the persistence writer's asynchronous close).
  *
- * DSH 0.3.0-rc.2 and 0.3.0-rc.3 expose no public "release one live session"
- * API to a third party: `sessions.store` and the entry's `detach` capability
- * live on the concrete SessionStore, while the `enter()` closure is a local
- * variable of the agent factory. This module therefore uses the private entry
- * capability, gated by `engines.dsh` (exact allowlist: 0.3.0-rc.2 and
- * 0.3.0-rc.3, both checked) and by shape checks here. It is NOT the deferred
+ * DSH 0.3.x (checked against 0.3.0-rc.2 through 0.3.0-rc.4) exposes no public
+ * "release one live session" API to a third party: `sessions.store` and the
+ * entry's `detach` capability live on the concrete SessionStore, while the
+ * `enter()` closure is a local variable of the agent factory. This module
+ * therefore uses the private entry capability. `engines.dsh` allows the 0.3
+ * minor line (`^0.3.0-rc.2`) so compatible maintenance releases are not refused
+ * at load time; the capability and shape checks here remain the fail-closed
+ * boundary for any release whose private layout differs. It is NOT the deferred
  * `enter()` closure: calling it while an append is in progress would bypass
  * the store's deferral, which is why `stopLiveWork` must confirm idle first. A
  * raw `store.delete()` is never used as a fallback — it would drop the entry
@@ -251,7 +253,7 @@ function detachLiveSession(ctx, sessionId, cascade = null) {
     }
     if (!liveEntry) return false
     failDetach(
-      `session ${sessionId} is live but this DSH session store does not expose the 0.3.0-rc.2 / 0.3.0-rc.3 entry table`,
+      `session ${sessionId} is live but this DSH session store does not expose the expected 0.3 entry table`,
       'session-store-shape-unsupported',
     )
   }
