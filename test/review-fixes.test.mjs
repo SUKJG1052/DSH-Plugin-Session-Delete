@@ -603,16 +603,31 @@ describe('评审修复回归：活会话释放与租约证据', { concurrency: f
 })
 
 describe('评审修复回归：运行时形状与版本断言', { concurrency: false }, () => {
-  test('package.json 的 engines.dsh 使用覆盖 0.4.x 的向前兼容范围，不再写死精确版本', () => {
+  test('package.json 的 engines.dsh 同时覆盖 0.3.x 与 0.4.x，不再写死精确版本', () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-    // SemVer caret on a pre-1.0 minor: >=0.4.0-alpha.1 <0.5.0-0. This admits
-    // alpha.2, rc.1, later 0.4.x prereleases and the stable 0.4 line without
-    // admitting a new minor. The lower bound must copy the running version
-    // verbatim, prerelease suffix included: a bare ^0.4.0 would reject the
-    // 0.4.0-alpha.1 runtime. The runtime shape checks in live-session remain
-    // the safety boundary for the one private capability the feature needs.
-    assert.equal(pkg.engines?.dsh, '^0.4.0-alpha.1')
-    assert.doesNotMatch(pkg.engines.dsh, /\|\|/)
+    // Two caret ranges OR'd together. Caret on a pre-1.0 minor expands to
+    // >=lower <next-minor-0, so this is >=0.3.0-rc.2 <0.4.0-0 ||
+    // >=0.4.0-alpha.1 <0.5.0-0: the whole 0.3 line plus the whole 0.4 line.
+    //
+    // Both bounds must copy their release verbatim, prerelease suffix
+    // included: a bare ^0.4.0 would reject the 0.4.0-alpha.1 runtime, because
+    // a prerelease only matches a range whose comparator carries a
+    // prerelease on the same [major, minor, patch] tuple.
+    //
+    // The `||` is intentional here and is the one place this repo allows it:
+    // two adjacent major lines cannot be expressed as one contiguous range
+    // without relying on DSH's includePrerelease evaluation. DSH does pass
+    // includePrerelease: true (dsh-app-boot/src/plugin-compatibility.ts), so a
+    // single ">=0.3.0-rc.2 <0.5.0-0" would also work *inside DSH* — this form
+    // additionally reads correctly under plain SemVer.
+    //
+    // The runtime shape checks in live-session remain the safety boundary for
+    // the one private capability the feature needs.
+    assert.equal(pkg.engines?.dsh, '^0.3.0-rc.2 || ^0.4.0-alpha.1')
+    // Guard the bound semantics rather than just the literal string.
+    for (const part of pkg.engines.dsh.split('||').map((s) => s.trim())) {
+      assert.match(part, /^\^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/, `each range must keep its prerelease suffix: ${part}`)
+    }
   })
 
   test('sessions 服务存在但缺少 get：在删除前报 live-state-unknown', async () => {
