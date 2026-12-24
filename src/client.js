@@ -610,23 +610,62 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Determine whether `sessionId` is currently displayed in the main view using
-     * public `retainedBy.mainView > 0` on `sessions.list`, falling back to
-     * `snapshot.current` only on older mock/test stores.
+     * Read a positive retention count, tolerating anything a store may hand back.
+     *
+     * Both keys the shell uses to mark the main view are contributed by
+     * declaration merging rather than by the base contract: `ui-workspace` adds
+     * `mainView` to `SessionReferenceSourceMap`, and it is the only package that
+     * declares the `conversation` retain facet. A store that lacks them — an
+     * older build, a foreign composition, or any mock — must degrade instead of
+     * throwing, so every read is guarded and a non-number counts as absent.
+     */
+    function positiveCount(source, key) {
+      try {
+        const count = source ? source[key] : undefined
+        return typeof count === 'number' && count > 0 ? count : 0
+      } catch {
+        return 0
+      }
+    }
+
+    /** `retainedBy.mainView` — the source label the 0.4.0 main view retains under. */
+    function mainViewCount(summary) {
+      return positiveCount(summary && summary.retainedBy, 'mainView')
+    }
+
+    /** `retainedFacets.conversation` — the facet the 0.4.0 main view retains. */
+    function mainFacetCount(summary) {
+      return positiveCount(summary && summary.retainedFacets, 'conversation')
+    }
+
+    /**
+     * Determine whether `sessionId` is currently displayed in the main view.
+     *
+     * The authoritative signal is the retention the shell's own navigation
+     * records for the viewed Session. DSH 0.4.0 marks it with
+     * `retain(target, { source: 'mainView', facets: { conversation: true } })`,
+     * so `retainedBy.mainView > 0` is read first and the retained facet answers
+     * for a build where only that half of the merge survived. Both keys are
+     * declaration-merged, so their absence is normal and falls through to the
+     * legacy shapes (`snapshot.current`, then `workspace.mainReference`) that
+     * older stores and test harnesses still expose.
      */
     function isMainSession(sessionId, snapshot, workspace) {
       if (!sessionId) return false
       try {
         const byId = snapshot && snapshot.byId ? snapshot.byId : null
         const summary = byId ? byId[sessionId] : null
-        if (summary && summary.retainedBy && typeof summary.retainedBy.mainView === 'number') {
-          return summary.retainedBy.mainView > 0
+        const retained = summary && summary.retainedBy ? summary.retainedBy : null
+        if (retained && typeof retained.mainView === 'number') {
+          // A present count is decisive even when it is zero: the store knows the
+          // label and says this Session does not hold it.
+          return retained.mainView > 0
         }
         if (byId) {
-          const anyMainView = Object.values(byId).some(
-            (item) => item && item.retainedBy && typeof item.retainedBy.mainView === 'number' && item.retainedBy.mainView > 0,
-          )
-          if (anyMainView) return false
+          const rows = Object.values(byId)
+          if (rows.some((item) => mainViewCount(item) > 0)) return false
+          // No `mainView` label anywhere: the facet still identifies the view.
+          if (rows.some((item) => mainFacetCount(item) > 0)) return mainFacetCount(summary) > 0
         }
         if (snapshot && snapshot.current !== undefined) return snapshot.current === sessionId
         if (workspace && workspace.mainReference && workspace.mainReference.sessionId !== undefined) {
@@ -636,6 +675,39 @@ window.__ModuleLoader__.load({
         /* ignore */
       }
       return false
+    }
+
+    /**
+     * Move the main view after a delete: open the next survivor, or start a fresh
+     * Session when none is left.
+     *
+     * DSH 0.4.0's `uiWorkspace` exposes exactly those two entry points. Its
+     * `clearMain()` is private to the Workspace navigation class and
+     * `mainReference` is internal state, so neither is callable and neither may
+     * be invented here. Doing nothing when no survivor is left would be wrong:
+     * the shell only clears the main view on *archive*, so `mainReference` would
+     * keep pointing at the removed Session and leave it on screen. `startSession()`
+     * is the public call that replaces that view.
+     *
+     * @returns the name of the method that ran, or `null` when none was available.
+     */
+    function navigateAfterDelete(workspace, next, service) {
+      if (workspace) {
+        if (next && typeof workspace.openSession === 'function') {
+          workspace.openSession(next)
+          return 'openSession'
+        }
+        if (!next && typeof workspace.startSession === 'function') {
+          workspace.startSession()
+          return 'startSession'
+        }
+        return null
+      }
+      if (next && service && typeof service.open === 'function') {
+        service.open(next)
+        return 'open'
+      }
+      return null
     }
 
     /**
@@ -1215,13 +1287,7 @@ window.__ModuleLoader__.load({
             archivedIds = []
           }
           const next = pickNextSessionId(targetId, snapshot, archivedIds)
-          if (workspace) {
-            if (next && typeof workspace.openSession === 'function') workspace.openSession(next)
-            else if (!next && typeof workspace.startSession === 'function') workspace.startSession()
-            else if (!next && typeof workspace.clearMain === 'function') workspace.clearMain()
-          } else if (next && service && typeof service.open === 'function') {
-            service.open(next)
-          }
+          navigateAfterDelete(workspace, next, service)
         } catch {
           /* best-effort */
         }
@@ -1636,6 +1702,7 @@ window.__ModuleLoader__.load({
       sweepStaleClientState,
       resolveTargetFromStore,
       isMainSession,
+      navigateAfterDelete,
       pickNextSessionId,
       pickCandidates,
       titleCandidates,

@@ -603,13 +603,15 @@ describe('评审修复回归：活会话释放与租约证据', { concurrency: f
 })
 
 describe('评审修复回归：运行时形状与版本断言', { concurrency: false }, () => {
-  test('package.json 的 engines.dsh 使用覆盖 0.3.x 的向前兼容范围，不再写死精确版本', () => {
+  test('package.json 的 engines.dsh 使用覆盖 0.4.x 的向前兼容范围，不再写死精确版本', () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-    // SemVer caret on a pre-1.0 minor: >=0.3.0-rc.2 <0.4.0-0. This admits rc.3,
-    // rc.4, later 0.3.x prereleases and the stable 0.3 line without admitting
-    // a new minor. The runtime shape checks in live-session remain the safety
-    // boundary for the one private capability the feature needs.
-    assert.equal(pkg.engines?.dsh, '^0.3.0-rc.2')
+    // SemVer caret on a pre-1.0 minor: >=0.4.0-alpha.1 <0.5.0-0. This admits
+    // alpha.2, rc.1, later 0.4.x prereleases and the stable 0.4 line without
+    // admitting a new minor. The lower bound must copy the running version
+    // verbatim, prerelease suffix included: a bare ^0.4.0 would reject the
+    // 0.4.0-alpha.1 runtime. The runtime shape checks in live-session remain
+    // the safety boundary for the one private capability the feature needs.
+    assert.equal(pkg.engines?.dsh, '^0.4.0-alpha.1')
     assert.doesNotMatch(pkg.engines.dsh, /\|\|/)
   })
 

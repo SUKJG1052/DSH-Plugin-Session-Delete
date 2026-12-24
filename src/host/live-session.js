@@ -38,29 +38,143 @@ const DEFAULT_STOP_TIMEOUT_MS = 15000
 /** Time-boxed scope disposal, for the same reason. */
 const DEFAULT_DISPOSE_TIMEOUT_MS = 5000
 
-/** Kill any active background jobs owned by `sessionId` via `ctx.jobs`. */
+/** Job statuses that still own live work, i.e. the ones the delete must stop. */
+const LIVE_JOB_STATUS = new Set(['running', 'stopping'])
+
+/**
+ * Enumerate and kill the active background jobs owned by `sessionId`.
+ *
+ * ## Why this module never calls `JobRegistry.detach()`
+ *
+ * DSH 0.4.0-alpha.1 added `JobView.attached?: true` and
+ * `JobRegistry.detach(id, caller?)`. Its upgrade note says an attached
+ * foreground job "does not appear in `job.list`/`job_list` until `detach()`
+ * promotes it into the background roster". That sentence describes the
+ * `job_list` TOOL surface — not the `jobs.list()` SERVICE this module calls,
+ * and the difference is the whole safety question here:
+ *
+ *   - `@deepseek-ai/dsh-jobs-local` `list(caller?)` filters by OWNER only
+ *     (`src/index.ts:324-328`: `.filter(job => job.owner === undefined ||
+ *     job.owner.id === caller)`); `view()` still stamps `attached: true`
+ *     (`src/index.ts:449`). So `jobs.list(variant)` already returns attached
+ *     jobs.
+ *   - The `attached` filter sits one layer up, in the tool
+ *     (`@deepseek-ai/dsh-tool-jobs` `src/index.ts:548`:
+ *     `ctx.jobs.list(exec.agent?.id).filter(job => !job.attached)`).
+ *
+ * Therefore `detach()` would be the wrong call here, for three independent
+ * reasons: it does not stop work (`src/index.ts:354-359` only flips
+ * `job.attached` to false and announces `detached`); `kill()` never required a
+ * detached job; and detaching a still-running foreground job would *promote*
+ * it into the visible background roster — a user-visible side effect bought
+ * with zero safety value. This function stops work through `list` + `kill`
+ * alone, on every runtime that has them.
+ *
+ * ## Why the report has three enumeration states instead of `killed: 0`
+ *
+ * The old implementation returned `{ killed: 0, failed: [] }` both when it had
+ * proved there was nothing to kill AND when it could not read the registry at
+ * all. A caller cannot tell those apart, so a session could be deleted while
+ * its jobs were still running and the report would still look clean. The
+ * plugin's rule is "never assume, only report what was proven", so:
+ *
+ *   - `'not-applicable'` — the composition has no `ctx.jobs` service. No
+ *     registry exists, so no job can exist either; this is a normal answer,
+ *     and it is what every 0.3.x call and every jobs-less test context gets.
+ *   - `'confirmed'` — every listing call returned an array whose entries were
+ *     all inspected, and every live job this session owns was acted on. The
+ *     counters account for all of them.
+ *   - `'unavailable'` — the registry is present but could not be trusted: a
+ *     throwing `list`, a non-array result, a malformed view, or a live job the
+ *     registry refuses to kill. Each reason is ALSO pushed into `failed`, which
+ *     `delete-session.js` turns into `failures` → `complete: false`, so the
+ *     report says "a job may still be running" instead of implying a clean
+ *     stop.
+ *
+ * @returns `{ killed, settled, failed, enumeration, attached, notOwned }`.
+ */
 function stopSessionJobs(ctx, sessionId) {
-  const report = { killed: 0, failed: [] }
-  const jobs = ctx.get('jobs')
-  if (!jobs || typeof jobs.list !== 'function' || typeof jobs.kill !== 'function') return report
+  const report = { killed: 0, settled: 0, failed: [], enumeration: 'not-applicable', attached: 0, notOwned: 0 }
+  let jobs
+  try {
+    jobs = ctx.get('jobs')
+  } catch (error) {
+    // "Could not ask" is not "nothing to stop": record it as unproven.
+    report.enumeration = 'unavailable'
+    report.failed.push({ id: 'job-registry', error: errorCode(error) })
+    return report
+  }
+  if (!jobs) return report
+  if (typeof jobs.list !== 'function') {
+    report.enumeration = 'unavailable'
+    report.failed.push({ id: 'job-registry', error: 'job-list-unavailable' })
+    return report
+  }
+  const canKill = typeof jobs.kill === 'function'
+  // Both id spellings are queried because the registry keys ownership by the
+  // exact SessionId string. A registry that answers both (or ignores `caller`
+  // entirely) would otherwise hand the same job back twice and the second
+  // `kill()` would report `already-finished`, inflating `settled`. Inspecting
+  // each distinct job id once keeps the counters a factual account.
+  const seen = new Set()
+  let enumerated = true
   for (const variant of sessionIdVariants(sessionId)) {
-    let listed = []
+    let listed
     try {
-      listed = jobs.list(variant) || []
+      listed = jobs.list(variant)
     } catch (error) {
+      enumerated = false
       report.failed.push({ id: variant, error: errorCode(error) })
       continue
     }
+    if (!Array.isArray(listed)) {
+      enumerated = false
+      report.failed.push({ id: variant, error: 'job-list-shape-invalid' })
+      continue
+    }
     for (const job of listed) {
-      if (!job || job.owner !== variant) continue
-      if (job.status !== 'running' && job.status !== 'stopping') continue
+      if (!job || typeof job !== 'object') {
+        enumerated = false
+        report.failed.push({ id: variant, error: 'job-view-shape-invalid' })
+        continue
+      }
+      if (typeof job.id !== 'string' || job.id === '') {
+        enumerated = false
+        report.failed.push({ id: variant, error: 'job-view-shape-invalid' })
+        continue
+      }
+      if (seen.has(job.id)) continue
+      seen.add(job.id)
+      // `list(caller)` returns caller-OWNED and UNOWNED jobs. Anything whose
+      // owner is not this exact spelling is not ours to stop — killing it
+      // would reach into another session's work, so it is only counted.
+      if (job.owner !== variant) {
+        report.notOwned += 1
+        continue
+      }
+      if (!LIVE_JOB_STATUS.has(job.status)) continue
+      // Evidence that attached work was seen through `list` itself; recorded so
+      // a future reader can prove `detach()` was never needed.
+      if (job.attached === true) report.attached += 1
+      if (!canKill) {
+        enumerated = false
+        report.failed.push({ id: job.id, error: 'job-kill-unavailable' })
+        continue
+      }
+      let outcome
       try {
-        if (jobs.kill(job.id, variant, 'session deleted') === 'requested') report.killed += 1
+        outcome = jobs.kill(job.id, variant, 'session deleted')
       } catch (error) {
         report.failed.push({ id: job.id, error: errorCode(error) })
+        continue
       }
+      if (outcome === 'requested') report.killed += 1
+      else if (outcome === 'already-finished') report.settled += 1
+      // Anything else means the registry did not confirm the stop.
+      else report.failed.push({ id: job.id, error: 'job-kill-unconfirmed' })
     }
   }
+  report.enumeration = enumerated ? 'confirmed' : 'unavailable'
   return report
 }
 
@@ -102,6 +216,7 @@ async function stopLiveWork(ctx, sessionId, limits) {
     scopeError: null,
   }
   const warnings = []
+  if (jobs.enumeration === 'unavailable') warnings.push('job-enumeration-unavailable')
   const agents = ctx.get('agents')
   if (!agents) return { blocked: null, agent, jobs, warnings }
   if (typeof agents.get !== 'function') {
@@ -201,12 +316,12 @@ async function flushSessionIfLive(ctx, sessionId) {
  * Remove the session from the in-memory store so host lists stop returning it and
  * `session/disposed` fires (starting the persistence writer's asynchronous close).
  *
- * DSH 0.3.x (checked against 0.3.0-rc.2 through 0.3.0-rc.4) exposes no public
+ * DSH (checked against 0.3.0-rc.2 through 0.4.0-alpha.1) exposes no public
  * "release one live session" API to a third party: `sessions.store` and the
  * entry's `detach` capability live on the concrete SessionStore, while the
  * `enter()` closure is a local variable of the agent factory. This module
- * therefore uses the private entry capability. `engines.dsh` allows the 0.3
- * minor line (`^0.3.0-rc.2`) so compatible maintenance releases are not refused
+ * therefore uses the private entry capability. `engines.dsh` is
+ * `^0.4.0-alpha.1` (the 0.4 minor line) so compatible releases are not refused
  * at load time; the capability and shape checks here remain the fail-closed
  * boundary for any release whose private layout differs. It is NOT the deferred
  * `enter()` closure: calling it while an append is in progress would bypass

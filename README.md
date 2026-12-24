@@ -4,7 +4,7 @@
 
 **在 DeepSeek Harness 界面里彻底删除会话。** 归档只是隐藏，损坏的会话又删不掉 —— 这个插件补上最后一步：删掉就是真的删掉，**没有回收站，也不能撤销**。
 
-适配 DSH **0.3.x**（各版本的实际测试范围见下方兼容性表），Web 端与桌面端通用；`engines.dsh` 使用 `^0.3.0-rc.2`，同一 0.3.x 线上 DSH 更新不再因精确版本白名单失效。仍在 0.3.0-rc.1 的请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1)，0.2.2-rc.5 用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0)，0.2.1 及更早用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
+适配 DSH **0.4.0-alpha.1**（各版本的实际测试范围见下方兼容性表），Web 端与桌面端通用；`engines.dsh` 使用 `^0.4.0-alpha.1`，精确展开为 `>=0.4.0-alpha.1 <0.5.0-0`。**这条范围不接受任何 0.3.x**：在 0.3.x 上 DSH 会把整行插件判为 `incompatible-version` 并直接禁用，装上也不会生效，必须改用旧 tag —— 0.3.0-rc.2 ~ 0.3.0-rc.4 用 [v2.5.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.5.0)，仍在 0.3.0-rc.1 的用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1)，0.2.2-rc.5 用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0)，0.2.1 及更早用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7)。
 
 <img width="1800" height="1020" alt="删除会话确认弹窗" src="https://github.com/user-attachments/assets/c66f6185-457d-4261-9e10-1b44b9959896" />
 
@@ -30,11 +30,13 @@
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.5.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.6.0
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.5.0` →「安装」→ 重启 DSH。
+> 待发布：`v2.6.0` 标签尚未创建，上面两条命令在发布前会失败。发布前请改用 `#v2.5.0`。
+
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.6.0` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
@@ -64,24 +66,25 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| **0.3.0-rc.4** | 支持（v2.5.0 在运行中的 0.3.0-rc.4 实测重新加载与操作；版本门、客户端降级与回归结果见本版 Release） |
-| **0.3.0-rc.3** | 支持（v2.4.2 实测重新加载；v2.5.0 核对共用的宿主与客户端契约并保持回归通过） |
-| **0.3.0-rc.2** | 支持（v2.4.1 实测隔离加载、路由与删除；v2.5.0 核对共用的核心契约并保持回归通过） |
-| 0.3.x 后续版本（rc.5、0.3.0 正式版及补丁） | 版本门放行（`^0.3.0-rc.2` 精确展开为 `>=0.3.0-rc.2 <0.4.0-0`）；未逐版实测。活会话删除前会核对 `sessions` registry 与 SessionStore 私有 entry 形状，无法证明可安全释放时以 `500` / `409` 拒绝 |
-| 0.3.0-rc.1 | 不支持 v2.5.x：请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
-| 0.2.2-rc.5 | 不支持 v2.5.x：请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
+| **0.4.0-alpha.1** | 支持（本版）：`engines.dsh` 已放开到 `^0.4.0-alpha.1`，并按该版本的升级指南与公开契约逐条核对（`jobs` 的 attached 语义、客户端 `retainedBy.mainView` 与 `uiWorkspace` 公开入口）。整机删除回放未记录 |
+| 0.4.x 后续预发布与正式版（alpha.2、rc.x、0.4.0 及补丁） | 版本门放行（`^0.4.0-alpha.1` 精确展开为 `>=0.4.0-alpha.1 <0.5.0-0`）；未逐版实测。活会话删除前会核对 `sessions` registry 与 SessionStore 私有 entry 形状，无法证明可安全释放时以 `500` / `409` 拒绝 |
+| 0.3.x 全集（0.3.0-rc.2 ~ 0.3.0-rc.4 及后续） | 历史支持（v2.5.x 及更早）：**新版门槛不接受 0.3.x**，装新版会被禁用整行。0.3.0-rc.2 ~ 0.3.0-rc.4 请用 [v2.5.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.5.0)（该版本实测重新加载与删除，并核对共用契约） |
+| 0.3.0-rc.1 | 历史支持（v2.3.1）：新版不支持，请用 [v2.3.1](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.3.1) |
+| 0.2.2-rc.5 | 历史支持（v2.2.0）：新版不支持，请在 0.3 之前的 DSH 上用 [v2.2.0](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v2.2.0) |
 | 0.2.0 ~ 0.2.2-rc.4 | 不支持：host 使用 `connection.fetch` 与 `subagents` / `schedule` 服务；请用 [v1.0.7](https://github.com/SUKJG1052/DSH-Plugin-Session-Delete/tree/v1.0.7) |
 | 0.1.x | 不支持：0.2.0 起 ui-primitives 图标命名与侧栏菜单槽位契约都已变更 |
 
-**为什么这次更新没有再次把插件挡在门外**：v2.4.2 把 `engines.dsh` 收窄为两个精确版本，DSH 发 rc.4 时整包即被 `incompatible-version` 拒绝。v2.5.0 恢复为 SemVer 兼容范围 `^0.3.0-rc.2`，同类 0.3.x 更新不再需要先改白名单。客户端也不再硬依赖 DSH 的私有 `ui-primitives` 模块：它仍是可用时的视觉增强，但模块加载失败或所需导出不是函数时自动降级到内置组件，slot 不会因这一可选导入失败而整块空白。若宿主仍提供同名函数却改掉其 props 或内部语义，插件无法自动识别这种静默变更。
+**为什么这次要同时改门槛并重写兼容叙事**：v2.4.2 把 `engines.dsh` 收窄为两个精确版本，DSH 发 rc.4 时整包即被 `incompatible-version` 拒绝；v2.5.0 用 `^0.3.0-rc.2` 修好了 0.3.x 线，但那条范围的上界是 `<0.4.0-0`，**不接纳任何 0.4.x**。本版把范围改为 `^0.4.0-alpha.1`，去掉了 0.3.x，换来 0.4.x 线的放行；代价是 0.3.x 用户必须留在旧 tag（见上表）。客户端也不再硬依赖 DSH 的私有 `ui-primitives` 模块：它仍是可用时的视觉增强，但模块加载失败或所需导出不是函数时自动降级到内置组件，slot 不会因这一可选导入失败而整块空白。若宿主仍提供同名函数却改掉其 props 或内部语义，插件无法自动识别这种静默变更。
 
-**仍不能保证永不失效的地方**：DSH 0.3.x（含 rc.2、rc.3、rc.4）仍未向第三方插件公开「按会话释放运行时」的接口，`live-session` 必须使用 SessionStore 的私有 `sessions.store` / `entry.detach`（已核对的这些版本中为同一形状）。`^0.3.0-rc.2` 只放行 0.3.x，**不会自动接纳 0.4.0 或更高版本**；即使同线未来版本仍被放行，活会话释放路径也会先核对 `sessions` registry 与 SessionStore 私有 entry 的形状：读取不到、没有 `get` 或 detach 能力时分别以 `500 live-state-unknown` / `409 detach-unsupported` 等错误拒绝，不会猜着删。更广的保证不成立：`jobs`、`subagents`、`schedule` 等可选辅助服务若缺失或形状改变，仍按原有警告 / 部分成功语义处理。若上游改掉 SessionStore 私有结构，完整删除可能退化为明确报错，需要再次适配；这比静默损坏数据或整包消失更可控，也是当前没有公开接口时能做到的安全上限。
+**0.4.0-alpha.1 带来了什么，插件怎么应对**：该版升级指南共 12 条，与本插件相关的实际只有一条 `v0.4.0-alpha.1/job-registry-detach` —— `JobRegistry` 新增 `detach(id, caller?)`，`JobView` 新增 `attached?: true`，前台 shell 作业以 `attached: true` 注册。指南说「附着作业在 `detach()` 之前不出现在 `job.list` / `job_list` 中」，**实测澄清了这句的适用层**：`@deepseek-ai/dsh-jobs-local` 的 `list()` 服务层只按 owner 过滤，`view()` 照样给记录盖上 `attached: true`，所以插件拿到的服务层结果**包含**附着作业；过滤发生在上层 `@deepseek-ai/dsh-tool-jobs` 的 `job_list` 工具里。结论是删除链路**不调用 `detach()`**：`detach()` 既不停止作业，也会把仍在运行的前台作业提升进可见后台名册，是一个用户可见的副作用。客户端侧，`retainedBy.mainView` 在 0.4.0-alpha.1 中仍然可用（由 `declare module` 声明合并扩展），插件据此判定「哪个会话正显示在主视图」；但 `uiWorkspace` 上确实没有 `mainReference` 与 `clearMain`，因此删除后只能走公开的 `openSession()` / `startSession()` 换视图。
 
-**已知限制（DSH 0.3.x）**：`AgentHandle` 只暴露给创建者，第三方插件无法调用完整的 AgentLoop teardown。插件会等待 `whenIdle`、释放 scope、关闭持久化 writer 并移除 session；原 Agent 仍可能留在 `ctx.agents` 注册表中，直到进程重启或上游提供公开的按会话释放接口。
+**仍不能保证永不失效的地方**：DSH 到 0.4.0-alpha.1 仍未向第三方插件公开「按会话释放运行时」的接口，`live-session` 必须使用 SessionStore 的私有 `sessions.store` / `entry.detach`（0.3.0-rc.2 ~ 0.4.0-alpha.1 已核对的版本中为同一形状）。`^0.4.0-alpha.1` 放行 0.4.x，上界 `<0.5.0-0`，不会接纳 0.5.0 及更高版本；即使同线未来版本仍被放行，活会话释放路径也会先核对 `sessions` registry 与 SessionStore 私有 entry 的形状：读取不到、没有 `get` 或 detach 能力时分别以 `500 live-state-unknown` / `409 detach-unsupported` 等错误拒绝，不会猜着删。更广的保证不成立：`jobs`、`subagents`、`schedule` 等可选辅助服务若缺失或形状改变，仍按原有警告 / 部分成功语义处理。若上游改掉 SessionStore 私有结构，完整删除可能退化为明确报错，需要再次适配；这比静默损坏数据或整包消失更可控，也是当前没有公开接口时能做到的安全上限。
+
+**已知限制**：`AgentHandle` 只暴露给创建者，第三方插件无法调用完整的 AgentLoop teardown。插件会等待 `whenIdle`、释放 scope、关闭持久化 writer 并移除 session；原 Agent 仍可能留在 `ctx.agents` 注册表中，直到进程重启或上游提供公开的按会话释放接口。
 
 ## 许可证与致谢
 
-MIT，完整文本见 [LICENSE](LICENSE)。本仓库源自 [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) 的初始实现，自 v0.4.0 起按 DSH 0.2.x 的接口独立维护；上游与本仓库的版权声明都保留在 LICENSE 中。
+MIT，完整文本见 [LICENSE](LICENSE)。本仓库源自 [lsz-asd/dsh-plugin-session-delete](https://github.com/lsz-asd/dsh-plugin-session-delete) 的初始实现，自**本插件 v0.4.0**（注意：指本仓库自己的版本号，与 DSH 0.4.0 无关）起按 DSH 0.2.x 的接口独立维护；上游与本仓库的版权声明都保留在 LICENSE 中。
 
 **开发协作**：
 v2.0.0 的模块化重构（`src/client/`、`src/host/` 的拆分与 cascade 雏形）由 **Gemini 4 Hydrogen** 完成；随后的缺陷修复与验证（客户端单文件 bundle、日志解码与完整性扫描、400/404 语义、真实级联删除、两个冒烟测试）由 **DeepSeek V4.1 Flash** 完成；
@@ -90,6 +93,7 @@ v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标
 v2.4.1 的宿主端模块化、客户端 runtime 化、安全网恢复与失败报告修复同样由 **DeepSeek V4.1 Flash** 完成并验证。
 v2.4.2 的 DSH 0.3.0-rc.3 兼容性核对、版本范围更新、回归测试与实际加载验证同样由 **DeepSeek V4.1 Flash** 完成；本版还纳入此前未发布的评审修复（实现者未记录）。
 v2.5.0 的根因初判、rc.3 与 rc.4 包差异核对及测试基线由 **DeepSeek V4.1 Flash** 完成；SemVer 范围恢复、客户端可选原语降级、回归测试补充、中英文文档更新、隔离实例实际删除与桌面端重新加载验证由 **DeepSeek Flash**（运行时模型路由 `deepseek-official/deepseek-flash`）完成。
+本版（DSH 0.4.0-alpha.1 适配）由 **DeepSeek V4.1 Flash** 完成：实现部分为 `engines.dsh` 改为 `^0.4.0-alpha.1`、`stopSessionJobs` 的三态枚举重写（`not-applicable` / `confirmed` / `unavailable`，无法枚举时写入 `failed` 而非静默返回 `killed: 0`）、客户端 `isMainSession` 对 `retainedBy.mainView` 与 `retainedFacets.conversation` 的判定补强、删除后跳转改用真实存在的 `startSession()` 并移除失效的 `clearMain` 调用；验证部分为 SemVer 范围用两份 semver 实现交叉验证、`npm test` 全绿（3 套冒烟 + 87 项）、`plugin_manager` 确认两个插件行均为 `active`。维护者 **SUKJG1052** 负责需求、审阅与发布。
 
 [English version →](README.en.md)
 
