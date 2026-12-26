@@ -88,7 +88,7 @@ async function readJsonLimited(request, maxBytes) {
       bytes.set(chunk, offset)
       offset += chunk.byteLength
     }
-    return { ok: true, value: JSON.parse(new TextDecoder().decode(bytes)) }
+    return { ok: true, value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) }
   } catch {
     return { ok: false, status: 400, error: 'invalid JSON body' }
   }

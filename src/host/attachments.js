@@ -5,7 +5,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { setImmediate as tickImmediate } from 'node:timers/promises'
-import { attachmentsRoot, encodeSegment, errorCode, readDirSafe, sessionIdVariants } from './core.js'
+import { attachmentsRoot, encodeSegment, errorCode, readDirDetailed, readDirSafe, sessionIdVariants } from './core.js'
 import { findSessionDirsDetailed, readLogTextFromDir, sessionLogScan } from './logs.js'
 
 /** A blob younger than this may belong to a turn that is still settling (or another live session). */
@@ -106,13 +106,14 @@ function attachmentBlobAgeMs(hash) {
  */
 function makeDeletable(target, isDir = false) {
   try {
-    fs.chmodSync(target, 0o777)
+    fs.chmodSync(target, isDir ? 0o700 : 0o600)
   } catch {
     /* absent or already writable */
   }
   if (!isDir) return
   for (const entry of readDirSafe(target)) {
-    // `entry.isDirectory()` is false for symlinks, so recursion never crosses them.
+    // Never follow symlinks: chmodSync on a symlink would alter permissions outside attachments.
+    if (entry.isSymbolicLink()) continue
     makeDeletable(path.join(target, entry.name), entry.isDirectory())
   }
 }
@@ -122,7 +123,7 @@ function removeBlobPath(target) {
   try {
     const stat = fs.lstatSync(target)
     const isDir = stat.isDirectory()
-    makeDeletable(target, isDir)
+    if (!stat.isSymbolicLink()) makeDeletable(target, isDir)
     if (isDir) fs.rmSync(target, { recursive: true, force: true })
     else fs.rmSync(target, { force: true })
     return { removed: true, error: null, missing: false }
@@ -210,6 +211,7 @@ async function gcSessionAttachments(sessionId, hashes) {
     if (removal.removed) result.removed += 1
     for (const failure of removal.failures) result.failures.push(failure)
   }
+  if (result.removed > 0) removeEmptyAttachmentDirs()
   return result
 }
 
@@ -263,20 +265,26 @@ async function gcOrphanAttachments({ dryRun = false } = {}) {
   report.referenced = referenced.size
   for (const sub of BLOB_DIRS) {
     const base = path.join(attachmentsRoot(), sub)
-    for (const prefixDir of readDirSafe(base)) {
+    const baseRead = readDirDetailed(base)
+    if (!baseRead.ok) {
+      report.failures.push({ hash: null, error: baseRead.error })
+      continue
+    }
+    for (const prefixDir of baseRead.entries) {
       if (!prefixDir.isDirectory()) continue
       const prefixPath = path.join(base, prefixDir.name)
-      for (const blob of readDirSafe(prefixPath)) {
+      const prefixRead = readDirDetailed(prefixPath)
+      if (!prefixRead.ok) {
+        report.failures.push({ hash: null, error: prefixRead.error })
+        continue
+      }
+      for (const blob of prefixRead.entries) {
         report.blobs += 1
         if (!HEX64.test(blob.name)) continue
         if (referenced.has(blob.name)) continue
         const target = path.join(prefixPath, blob.name)
-        let age = null
-        try {
-          age = Date.now() - fs.lstatSync(target).mtimeMs
-        } catch {
-          continue
-        }
+        const age = attachmentBlobAgeMs(blob.name)
+        if (age === null) continue
         if (age < ATTACHMENT_MIN_AGE_MS) {
           report.keptFresh += 1
           continue

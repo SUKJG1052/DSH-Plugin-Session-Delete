@@ -18,6 +18,7 @@ import { cleanupSubagents } from '../src/host/cascade.js'
 import { encodeSegment } from '../src/host/core.js'
 import { deleteSessionCore } from '../src/host/delete-session.js'
 import { readLogTextFromDir } from '../src/host/logs.js'
+import { stopLiveWork } from '../src/host/live-session.js'
 import { sweepOrphans } from '../src/host/sessions.js'
 import { cleanupWorkspaceAccounting } from '../src/host/storage.js'
 import vm from 'node:vm'
@@ -889,5 +890,409 @@ describe('评审修复回归：边界条件与竞态修复', () => {
     storage.set('dsh.sessions.current', 'session-1')
     mod.__test.clearClientSessionState('1')
     assert.equal(storage.has('dsh.sessions.current'), false)
+  })
+})
+
+describe('深度审计回归：客户端锁死、匹配边界与宿主安全', { concurrency: false }, () => {
+  function createPersistentReact() {
+    const store = new Map()
+    let cursor = null
+    let onUpdate = () => {}
+    const slot = (init) => {
+      const key = `${cursor.path}#${cursor.index++}`
+      if (!store.has(key)) store.set(key, init)
+      const set = (next) => {
+        store.set(key, typeof next === 'function' ? next(store.get(key)) : next)
+        onUpdate()
+      }
+      return [store.get(key), set]
+    }
+    const React = {
+      Fragment: Symbol('Fragment'),
+      createElement(type, props, ...children) {
+        const merged = { ...(props || {}) }
+        const flat = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false)
+        if (flat.length > 0) merged.children = flat.length === 1 ? flat[0] : flat
+        return { type, props: merged }
+      },
+      useState: (init) => slot(init),
+      useRef: (init) => {
+        const key = `${cursor.path}#${cursor.index++}`
+        if (!store.has(key)) store.set(key, { current: init })
+        return store.get(key)
+      },
+      useCallback: (fn) => fn,
+      useEffect: (fn) => { cursor.effects.push(fn) },
+    }
+    const ran = new Set()
+    function render(node, path = 'root') {
+      if (node === null || node === undefined || typeof node === 'boolean') return node
+      if (typeof node === 'string' || typeof node === 'number') return node
+      if (Array.isArray(node)) return node.map((child, i) => render(child, `${path}.${i}`))
+      if (typeof node !== 'object') return node
+      const { type, props } = node
+      if (typeof type === 'function') {
+        const prev = cursor
+        cursor = { path, index: 0, effects: [] }
+        try {
+          return render(type(props), path)
+        } finally {
+          const effects = cursor.effects
+          cursor = prev
+          if (!ran.has(path)) {
+            ran.add(path)
+            for (const eff of effects) eff()
+          }
+        }
+      }
+      return node
+    }
+    return {
+      React,
+      mount(component, props) {
+        let tree = null
+        const draw = () => { tree = render({ type: component, props: props || {} }) }
+        onUpdate = draw
+        draw()
+        return () => tree
+      },
+    }
+  }
+
+  function loadClientApp({ storage = new Map(), services = {}, fetchImpl } = {}) {
+    const localStorage = {
+      get length() { return storage.size },
+      key: (i) => Array.from(storage.keys())[i] ?? null,
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    }
+    const listeners = new Map()
+    const window = {
+      localStorage,
+      CustomEvent: class CustomEvent {
+        constructor(type, init) { this.type = type; this.detail = init && init.detail }
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type).add(fn)
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn) },
+      dispatchEvent(ev) {
+        for (const fn of Array.from(listeners.get(ev.type) || [])) fn(ev)
+        return true
+      },
+    }
+    let loaded = null
+    window.__ModuleLoader__ = { load(spec) { loaded = spec } }
+    const sandbox = {
+      window,
+      navigator: { languages: ['zh-CN'], language: 'zh-CN' },
+      console,
+      setTimeout,
+      clearTimeout,
+      fetch: fetchImpl || (async () => ({ ok: false, status: 500, json: async () => ({}) })),
+    }
+    vm.runInNewContext(readFileSync(join(ROOT, 'src', 'client.js'), 'utf8'), sandbox)
+    const { React, mount } = createPersistentReact()
+    const primitives = {
+      Modal: (props) => ({ type: 'Modal', props }),
+      MenuItemButton: (props) => ({ type: 'MenuItemButton', props }),
+      IconTrashOutlineRegular: (props) => ({ type: 'svg', props }),
+    }
+    const exported = loaded.factory((id) => {
+      if (id === 'react') return React
+      if (id === '@deepseek-ai/dsh-client-ui-primitives') return primitives
+      throw new Error(`unexpected require: ${id}`)
+    })
+    const registered = []
+    const deferred = []
+    const makeScope = (names) => {
+      const scope = { get: (n) => services[n], effect: (fn) => fn() }
+      for (const n of names) scope[n] = services[n]
+      return scope
+    }
+    const ctx = {
+      get: (name) => services[name],
+      inject(names, callback) {
+        if (names.every((n) => Boolean(services[n]))) {
+          callback(makeScope(names))
+        } else {
+          deferred.push({ names, callback })
+        }
+      },
+      effect: (fn) => fn(),
+      slots: {
+        inject: (_name, cb) => cb(),
+        register(descriptor, component) {
+          const rec = { descriptor, component, disposed: false }
+          registered.push(rec)
+          return () => { rec.disposed = true }
+        },
+      },
+    }
+    exported.apply(ctx)
+    const provide = (name, value) => {
+      services[name] = value
+      for (const item of deferred.splice(0)) {
+        if (item.names.every((n) => Boolean(services[n]))) {
+          item.callback(makeScope(item.names))
+        } else {
+          deferred.push(item)
+        }
+      }
+    }
+    return { exported, window, registered, mount, provide, storage }
+  }
+
+  test('客户端：持久 useRef 下连续删除两个会话不会被 busyRef 永久锁死，进行中事件仍被忽略', async () => {
+    let releaseFirst
+    const posted = []
+    const fetchImpl = (url, init) => {
+      if (String(url).endsWith('chameleon.session.delete')) {
+        const body = JSON.parse(init.body)
+        posted.push(body.sessionId)
+        if (body.sessionId === 'session-one') {
+          return new Promise((resolve) => {
+            releaseFirst = () => resolve({ ok: true, status: 200, json: async () => ({ ok: true, complete: true }) })
+          })
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, complete: true }) })
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, sessions: [] }) })
+    }
+    const { window, registered, mount } = loadClientApp({ fetchImpl })
+    const dialog = registered.find((r) => r.descriptor.name === 'shell.overlay')
+    const tree = mount(dialog.component, {})
+
+    window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', { detail: { sessionId: 'session-one', title: 'One' } }))
+    const ack1 = tree().props.children.find((c) => c?.type === 'label').props.children[0]
+    ack1.props.onChange({ target: { checked: true } })
+    tree().props.footer[1].props.onClick()
+
+    // 进行中派发新事件必须被忽略
+    window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', { detail: { sessionId: 'session-ignored', title: 'Ignored' } }))
+    assert.match(JSON.stringify(tree().props.children), /session-one/)
+    assert.doesNotMatch(JSON.stringify(tree().props.children), /session-ignored/)
+
+    releaseFirst()
+    await sleep(15)
+    assert.equal(tree(), null, '第一次删除成功后弹窗应关闭')
+
+    // 第二次打开并删除必须成功
+    window.dispatchEvent(new window.CustomEvent('chameleon:delete-session', { detail: { sessionId: 'session-two', title: 'Two' } }))
+    const second = tree()
+    assert.ok(second, '第一次删除后必须能再次打开弹窗')
+    assert.match(JSON.stringify(second.props.children), /session-two/)
+    const ack2 = second.props.children.find((c) => c?.type === 'label').props.children[0]
+    ack2.props.onChange({ target: { checked: true } })
+    tree().props.footer[1].props.onClick()
+    await sleep(15)
+    assert.equal(tree(), null)
+    assert.deepEqual(posted, ['session-one', 'session-two'])
+  })
+
+  test('客户端：clearClientSessionState 短 id（1 / dom）不误删其他会话的 genui 条目', () => {
+    const genuiValue = {
+      order: ['f:session-keep:dom:1', 'f:1:dom:x', 'f:dom:dom:y'],
+      'f:session-keep:dom:1': { a: 1 },
+      'f:1:dom:x': { a: 2 },
+      'f:dom:dom:y': { a: 3 },
+    }
+    const { exported, storage } = loadClientApp({
+      storage: new Map([['dsh.genui.interaction', JSON.stringify(genuiValue)]]),
+    })
+    exported.__test.clearClientSessionState('1')
+    exported.__test.clearClientSessionState('dom')
+    const after = JSON.parse(storage.get('dsh.genui.interaction'))
+    assert.deepEqual(after.order, ['f:session-keep:dom:1'])
+    assert.equal(Object.hasOwn(after, 'f:session-keep:dom:1'), true)
+    assert.equal(Object.hasOwn(after, 'f:1:dom:x'), false)
+    assert.equal(Object.hasOwn(after, 'f:dom:dom:y'), false)
+  })
+
+  test('客户端：sweepStaleClientState 在 childSessionId 为空字符串时保留活跃的 dsh.sessions.current', () => {
+    const current = JSON.stringify({ sessionId: 'session-live', subagentAddress: { childSessionId: '' } })
+    const { exported, storage } = loadClientApp({
+      storage: new Map([['dsh.sessions.current', current]]),
+    })
+    const removed = exported.__test.sweepStaleClientState([{ sessionId: 'session-live' }])
+    assert.equal(removed, 0)
+    assert.equal(storage.get('dsh.sessions.current'), current)
+  })
+
+  test('客户端：contextMenus 延迟到达时会注销先前挂载的旧版侧栏菜单项', () => {
+    const menuContributions = []
+    const { registered, provide } = loadClientApp({ services: {} })
+    const legacy = registered.find((r) => r.descriptor.name === 'sidebar.workspaces.session.menu.item')
+    assert.ok(legacy, '初始应挂载旧版侧栏菜单项')
+    assert.equal(legacy.disposed, false)
+
+    provide('contextMenus', {
+      register(entry) { menuContributions.push(entry); return () => {} },
+      notify() {},
+    })
+
+    assert.equal(legacy.disposed, true, '新版菜单注册后应注销旧版菜单项')
+    assert.equal(menuContributions.length, 2)
+  })
+
+  test('stopSessionJobs：忽略 caller 的注册表上，session- 前缀拥有的作业也能被正确停止', async () => {
+    const kills = []
+    const registry = {
+      list: () => [
+        { id: 'job-prefixed', owner: 'session-abc', status: 'running' },
+        { id: 'job-foreign', owner: 'other-session', status: 'running' },
+      ],
+      kill(id, caller, reason) {
+        kills.push({ id, caller, reason })
+        return 'requested'
+      },
+    }
+    const live = await stopLiveWork({ get: (n) => (n === 'jobs' ? registry : undefined) }, 'abc', { stopTimeoutMs: 100, disposeTimeoutMs: 100, releaseTimeoutMs: 100 })
+    assert.equal(live.jobs.killed, 1)
+    assert.equal(live.jobs.notOwned, 1)
+    assert.deepEqual(kills, [{ id: 'job-prefixed', caller: 'session-abc', reason: 'session deleted' }])
+  })
+
+  test('stopLiveWork：agents.get 抛错时 fail-closed 返回 agent-registry-unavailable', async () => {
+    await withTemporaryHome(async (home) => {
+      const target = 'agents-throw-target'
+      const dir = writeSession(home, target)
+      const ctx = {
+        get(name) {
+          if (name === 'agents') return { get() { throw new Error('agents offline') } }
+          return undefined
+        },
+      }
+      const error = await expectReject(deleteSessionCore(ctx, target))
+      assert.equal(error?.status, 409)
+      assert.equal(error?.code, 'agent-registry-unavailable')
+      assert.equal(existsSync(dir), true)
+    })
+  })
+
+  test('duplicateResult 包含 0.4.0 jobs 的全部字段', async () => {
+    const dup = await deleteSessionCore({}, 'dup-jobs-shape', { visited: new Set(['dup-jobs-shape']) })
+    for (const key of ['killed', 'settled', 'failed', 'enumeration', 'attached', 'notOwned']) {
+      assert.equal(Object.hasOwn(dup.jobs, key), true, `duplicate.jobs.${key}`)
+    }
+    assert.equal(dup.jobs.enumeration, 'not-applicable')
+  })
+
+  test('不存在的会话 + 投影缓存不可读时 fail-closed 返回 500 projection-state-unknown', async () => {
+    await withTemporaryHome(async (home) => {
+      mkdirSync(join(home, 'sessions', PROJECT), { recursive: true })
+      const ctx = {
+        get(name) {
+          if (name === 'storageDomain') return { get() { throw new Error('projcache down') } }
+          return undefined
+        },
+      }
+      const error = await expectReject(deleteSessionCore(ctx, 'missing-target'))
+      assert.equal(error?.status, 500)
+      assert.equal(error?.code, 'projection-state-unknown')
+    })
+  })
+
+  test('附件清理：不向符号链接调用 chmodSync，且跨桶存在新鲜副本时不删除旧 objects blob', async () => {
+    await withTemporaryHome(async (home) => {
+      const target = 'symlink-and-age-target'
+      const hashSym = 'c'.repeat(64)
+      const hashAge = 'd'.repeat(64)
+      writeSession(home, target, [{ type: 'message', text: `sha256:${hashSym}` }])
+      writeSession(home, 'live-holder', [{ type: 'message' }])
+
+      // 1) 符号链接不得被 chmodSync
+      const objDir = join(home, 'attachments', 'v1', 'objects', hashSym.slice(0, 2))
+      mkdirSync(objDir, { recursive: true })
+      const symPath = join(objDir, hashSym)
+      writeFileSync(symPath, 'target')
+      utimesSync(symPath, OLD, OLD)
+      const chmodCalls = []
+      const realLstat = fs.lstatSync
+      const realChmod = fs.chmodSync
+      fs.lstatSync = function patchedLstat(p, ...args) {
+        if (String(p) === symPath) {
+          return { isDirectory: () => false, isSymbolicLink: () => true, mtimeMs: OLD.getTime() }
+        }
+        return realLstat.call(fs, p, ...args)
+      }
+      fs.chmodSync = function patchedChmod(p, mode) {
+        chmodCalls.push({ p: String(p), mode })
+        return realChmod.call(fs, p, mode)
+      }
+      try {
+        const res = await deleteSessionCore({ get: () => undefined }, target)
+        assert.equal(res.ok, true)
+        assert.equal(chmodCalls.some((c) => c.p === symPath), false, '不得对符号链接调用 chmodSync')
+      } finally {
+        fs.lstatSync = realLstat
+        fs.chmodSync = realChmod
+      }
+
+      // 2) objects/<xx>/<hash> 很旧但 files/<xx>/<hash> 很新鲜：两者都必须保留
+      const oldObj = writeBlob(home, hashAge)
+      const freshFilesDir = join(home, 'attachments', 'v1', 'files', hashAge.slice(0, 2), hashAge)
+      mkdirSync(freshFilesDir, { recursive: true })
+      const now = new Date()
+      utimesSync(freshFilesDir, now, now)
+      const report = await sweepOrphans({ get: () => undefined }, { dryRun: false, attachments: true })
+      assert.equal(report.incomplete, false)
+      assert.equal(existsSync(oldObj), true, '同哈希存在新鲜 files 副本时不得删除旧 objects')
+      assert.equal(existsSync(freshFilesDir), true)
+    })
+  })
+
+  test('readLogTextFromDir：截断/损坏的 .jsonl.zstd（缺少 zstd magic）标为 incomplete', async () => {
+    await withTemporaryHome(async (home) => {
+      const dir = join(home, 'sessions', PROJECT, 'corrupt-zstd-dir')
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'session.v4.jsonl.zstd'), Buffer.from([0x28, 0xb5]))
+      const result = readLogTextFromDir(dir)
+      assert.equal(result.sawLog, true)
+      assert.equal(result.complete, false)
+    })
+  })
+
+  test('sweepOrphans：保护 ctx.sessions 中尚未落盘的活会话，不删除其投影行与工作区归属', async () => {
+    await withTemporaryHome(async (home) => {
+      writeSession(home, 'persisted-live')
+      const unmaterialized = 'unmaterialized-live'
+      const ghost = 'truly-ghost'
+      const rows = new Map([
+        [unmaterialized, { rows: {} }],
+        [ghost, { rows: {} }],
+      ])
+      const wsMembers = new Set([unmaterialized, ghost])
+      const table = {
+        entries: () => Array.from(rows.entries()),
+        get: (id) => rows.get(id),
+        delete: (id) => rows.delete(id),
+      }
+      const registry = {
+        pinnedSessionIds: [],
+        archivedSessionIds: [],
+        list: () => [{
+          workspaceId: 'w1',
+          sessionIds: [...wsMembers],
+          detachSession: async (id) => { wsMembers.delete(id) },
+        }],
+      }
+      const ctx = {
+        get(name) {
+          if (name === 'sessions') return { get: (id) => (id === unmaterialized ? { id } : undefined) }
+          if (name === 'storageDomain') return { get: (d) => (d === 'session_projcache' ? { table: () => table } : null) }
+          if (name === 'workspaceRegistry') return registry
+          return undefined
+        },
+      }
+      const report = await sweepOrphans(ctx, { dryRun: false })
+      assert.equal(report.incomplete, false)
+      assert.equal(rows.has(unmaterialized), true, '活的未落盘会话投影行不得被删除')
+      assert.equal(wsMembers.has(unmaterialized), true, '活的未落盘会话工作区归属不得被删除')
+      assert.equal(rows.has(ghost), false)
+      assert.equal(wsMembers.has(ghost), false)
+    })
   })
 })

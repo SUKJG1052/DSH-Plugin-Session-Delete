@@ -168,7 +168,7 @@ window.__ModuleLoader__.load({
       const dialog = useRef(null)
       const closeRef = useRef(onClose)
       closeRef.current = onClose
-      const Portal = useDocumentPortal()
+      const Portal = (typeof useDocumentPortal === 'function' ? useDocumentPortal() : null) || IdentityPortal
 
       useEffect(() => {
         if (!open || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
@@ -195,7 +195,7 @@ window.__ModuleLoader__.load({
           if (event.shiftKey && (document.activeElement === first || document.activeElement === node)) {
             event.preventDefault()
             last.focus()
-          } else if (!event.shiftKey && document.activeElement === last) {
+          } else if (!event.shiftKey && (document.activeElement === last || (typeof node.contains === 'function' && !node.contains(document.activeElement)))) {
             event.preventDefault()
             first.focus()
           }
@@ -461,8 +461,12 @@ window.__ModuleLoader__.load({
           }
         }
         if (locale && typeof locale.translate === 'function') {
-          const text = locale.translate(NS, key)
-          if (typeof text === 'string' && text !== key) return text
+          try {
+            const text = locale.translate(NS, key)
+            if (typeof text === 'string' && text !== key) return text
+          } catch {
+            /* fall through to the built-in dictionary */
+          }
         }
         return (fallbackLang() === 'en' ? en : zh)[key] || key
       }
@@ -714,13 +718,23 @@ window.__ModuleLoader__.load({
      * Pick the next navigable ordinary session after deleting `deletedId` (skipping
      * `deletedId`, archived sessions, and subagent child sessions).
      */
-    function pickNextSessionId(deletedId, snapshot, archivedIds) {
+    function pickNextSessionId(deletedId, snapshot, archivedIds, extraExcluded = []) {
       if (!snapshot || !Array.isArray(snapshot.ids)) return null
       const byId = snapshot.byId || {}
       const archived = new Set(Array.isArray(archivedIds) ? archivedIds : [])
-      const variants = new Set([deletedId, String(deletedId).replace(/^session-/, ''), `session-${String(deletedId).replace(/^session-/, '')}`])
+      const excluded = new Set()
+      for (const candidate of [deletedId, ...(Array.isArray(extraExcluded) ? extraExcluded : [])]) {
+        if (!candidate) continue
+        const raw = String(candidate)
+        const bare = bareSessionId(raw)
+        excluded.add(raw)
+        if (bare) {
+          excluded.add(bare)
+          excluded.add(`session-${bare}`)
+        }
+      }
       for (const id of snapshot.ids) {
-        if (!id || variants.has(id) || archived.has(id)) continue
+        if (!id || excluded.has(id) || archived.has(id)) continue
         const summary = byId[id]
         if (summary && summary.origin === 'subagent') continue
         return id
@@ -824,7 +838,11 @@ window.__ModuleLoader__.load({
     }
 
     function bareSessionId(value) {
-      return String(value || '').replace(/^session-/, '')
+      const trimmed = String(value || '').trim()
+      if (!trimmed) return ''
+      return trimmed.startsWith('session-') && trimmed.length > 'session-'.length
+        ? trimmed.slice('session-'.length)
+        : trimmed
     }
 
     function escapeRegExp(text) {
@@ -833,12 +851,13 @@ window.__ModuleLoader__.load({
 
     function idForms(rawSessionId) {
       const raw = String(rawSessionId || '').trim()
-      const bare = bareSessionId(raw)
       const forms = new Set()
-      if (raw) forms.add(raw.toLowerCase())
-      if (bare) {
-        forms.add(bare.toLowerCase())
-        forms.add(`session-${bare}`.toLowerCase())
+      if (!raw) return forms
+      forms.add(raw.toLowerCase())
+      const withoutPrefix = raw.startsWith('session-') ? raw.slice('session-'.length) : raw
+      if (withoutPrefix) {
+        forms.add(withoutPrefix.toLowerCase())
+        forms.add(`session-${withoutPrefix}`.toLowerCase())
       }
       return forms
     }
@@ -850,24 +869,40 @@ window.__ModuleLoader__.load({
      * `session-<id>` or raw `<id>` tokens in genui/selection records.
      */
     function sessionIdMatcher(rawSessionId) {
-      const bare = bareSessionId(rawSessionId)
-      const forms = idForms(rawSessionId)
-      const suffix = 'session-' + String(bare).toLowerCase()
-      const token = new RegExp('(?:^|[^0-9a-z_-])(?:session-)?' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
-      const prefixedToken = new RegExp('(?:^|[^0-9a-z_-])session-' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
+      const raw = String(rawSessionId || '').trim()
+      const withoutPrefix = raw.startsWith('session-') ? raw.slice('session-'.length) : raw
+      const forms = idForms(raw)
+      const suffix = withoutPrefix ? 'session-' + withoutPrefix.toLowerCase() : ''
+      const token = withoutPrefix
+        ? new RegExp('(?:^|[^0-9a-z_-])(?:session-)?' + escapeRegExp(withoutPrefix) + '(?![0-9a-z_-])', 'i')
+        : null
+      const prefixedToken = withoutPrefix
+        ? new RegExp('(?:^|[^0-9a-z_-])session-' + escapeRegExp(withoutPrefix) + '(?![0-9a-z_-])', 'i')
+        : null
       return {
         key: (key) => {
           if (typeof key !== 'string') return false
           const lower = key.toLowerCase()
-          if (lower.endsWith(suffix)) {
+          if (suffix && lower.endsWith(suffix)) {
             const prefixEnd = lower.length - suffix.length
             if (prefixEnd === 0 || lower[prefixEnd - 1] === '.' || lower[prefixEnd - 1] === ':') return true
           }
           const known = KNOWN_SESSION_KEY_RE.exec(key)
           return known ? forms.has(known[1].toLowerCase()) : false
         },
-        genuiValue: (text) => typeof text === 'string' && (prefixedToken.test(text) || forms.has(text.toLowerCase()) || new RegExp('(?:^|:)(?:session-)?' + escapeRegExp(bare) + '(?::|$)', 'i').test(text)),
-        selectionValue: (text) => typeof text === 'string' && token.test(text),
+        genuiValue: (text) => {
+          if (typeof text !== 'string') return false
+          if (forms.has(text.toLowerCase())) return true
+          if (prefixedToken && prefixedToken.test(text)) return true
+          const parts = text.split(':')
+          const candidate = parts.length >= 2 && parts[0].toLowerCase() === 'f' ? parts[1] : parts[0]
+          return Boolean(candidate && forms.has(candidate.toLowerCase()))
+        },
+        selectionValue: (text) => {
+          if (typeof text !== 'string') return false
+          if (!token) return forms.has(text.trim().toLowerCase())
+          return token.test(text)
+        },
       }
     }
 
@@ -907,15 +942,17 @@ window.__ModuleLoader__.load({
         const raw = store.getItem(GENUI_KEY)
         if (raw) {
           const parsed = JSON.parse(raw)
-          let changed = false
-          if (Array.isArray(parsed.order)) {
-            const order = parsed.order.filter((entry) => !match.genuiValue(entry))
-            if (order.length !== parsed.order.length) { parsed.order = order; changed = true }
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            let changed = false
+            if (Array.isArray(parsed.order)) {
+              const order = parsed.order.filter((entry) => !match.genuiValue(entry))
+              if (order.length !== parsed.order.length) { parsed.order = order; changed = true }
+            }
+            for (const key of Object.keys(parsed)) {
+              if (key !== 'order' && match.genuiValue(key)) { delete parsed[key]; changed = true }
+            }
+            if (changed) store.setItem(GENUI_KEY, JSON.stringify(parsed))
           }
-          for (const key of Object.keys(parsed)) {
-            if (key !== 'order' && match.genuiValue(key)) { delete parsed[key]; changed = true }
-          }
-          if (changed) store.setItem(GENUI_KEY, JSON.stringify(parsed))
         }
       } catch {
         /* malformed or foreign value: leave it */
@@ -974,21 +1011,23 @@ window.__ModuleLoader__.load({
         const raw = store.getItem(GENUI_KEY)
         if (raw) {
           const parsed = JSON.parse(raw)
-          let changed = false
-          const keep = (entry) => {
-            if (typeof entry !== 'string') return true
-            const match = GENUI_SESSION_TOKEN_RE.exec(entry)
-            return !match || isLive(match[1])
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            let changed = false
+            const keep = (entry) => {
+              if (typeof entry !== 'string') return true
+              const match = GENUI_SESSION_TOKEN_RE.exec(entry)
+              return !match || isLive(match[1])
+            }
+            if (Array.isArray(parsed.order)) {
+              const order = parsed.order.filter(keep)
+              if (order.length !== parsed.order.length) { parsed.order = order; changed = true }
+            }
+            for (const key of Object.keys(parsed)) {
+              if (key === 'order') continue
+              if (!keep(key)) { delete parsed[key]; changed = true }
+            }
+            if (changed) store.setItem(GENUI_KEY, JSON.stringify(parsed))
           }
-          if (Array.isArray(parsed.order)) {
-            const order = parsed.order.filter(keep)
-            if (order.length !== parsed.order.length) { parsed.order = order; changed = true }
-          }
-          for (const key of Object.keys(parsed)) {
-            if (key === 'order') continue
-            if (!keep(key)) { delete parsed[key]; changed = true }
-          }
-          if (changed) store.setItem(GENUI_KEY, JSON.stringify(parsed))
         }
       } catch {
         /* malformed value: leave it */
@@ -1002,7 +1041,7 @@ window.__ModuleLoader__.load({
             if (parsed && typeof parsed === 'object') {
               if (typeof parsed.sessionId === 'string' && parsed.sessionId && !isLive(parsed.sessionId)) stale = true
               if (parsed.subagentAddress && typeof parsed.subagentAddress.childSessionId === 'string'
-                && !isLive(parsed.subagentAddress.childSessionId)) stale = true
+                && parsed.subagentAddress.childSessionId && !isLive(parsed.subagentAddress.childSessionId)) stale = true
             }
           } catch {
             const match = /^(?:session-)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(current.trim())
@@ -1185,7 +1224,7 @@ window.__ModuleLoader__.load({
         })
         .then((data) => {
           if (!data || !data.ok || !Array.isArray(data.sessions)) {
-            settle({ status: 'not-found', sessionId: null, title: want, running: false, candidates: [] })
+            settle({ status: 'unreachable', sessionId: null, title: want, running: false, candidates: [] })
             return
           }
           const candidates = pickCandidates(titleCandidates(byIdFromHostList(data.sessions), want))
@@ -1254,15 +1293,16 @@ window.__ModuleLoader__.load({
       const wsListService = rt.services.workspaces
       const menuService = rt.services.contextMenus
       const beforeSnapshot = sessionSnapshotOf(service)
-      const deletedCurrent = isMainSession(targetId, beforeSnapshot, workspace)
+      const deletedChildIds = Array.isArray(data.cascade && data.cascade.deletedChildIds)
+        ? data.cascade.deletedChildIds
+        : []
+      const deletedCurrent = [targetId, ...deletedChildIds].some((id) => isMainSession(id, beforeSnapshot, workspace))
       const partial = data.complete === false
 
       onAccepted()
       try { clearClientSessionState(targetId) } catch { /* best-effort */ }
-      if (Array.isArray(data.cascade && data.cascade.deletedChildIds)) {
-        for (const childId of data.cascade.deletedChildIds) {
-          try { clearClientSessionState(childId) } catch { /* best-effort */ }
-        }
+      for (const childId of deletedChildIds) {
+        try { clearClientSessionState(childId) } catch { /* best-effort */ }
       }
       try {
         if (menuService && typeof menuService.notify === 'function') {
@@ -1294,7 +1334,7 @@ window.__ModuleLoader__.load({
           } catch {
             archivedIds = []
           }
-          const next = pickNextSessionId(targetId, snapshot, archivedIds)
+          const next = pickNextSessionId(targetId, snapshot, archivedIds, deletedChildIds)
           navigateAfterDelete(workspace, next, service)
         } catch {
           /* best-effort */
@@ -1324,6 +1364,7 @@ window.__ModuleLoader__.load({
         }, [])
 
         const openWith = useCallback((resolved) => {
+          busyRef.current = false
           setTarget(resolved || null)
           setSelectedId(null)
           setAcknowledged(false)
@@ -1357,14 +1398,14 @@ window.__ModuleLoader__.load({
         }, [openWith])
 
         const close = useCallback(() => {
-          if (busy) return
+          if (busyRef.current || busy) return
           requestSeqRef.current += 1
           setTarget(null)
           setError(null)
         }, [busy])
 
         const confirm = useCallback(() => {
-          if (busy || !acknowledged || !target) return
+          if (busyRef.current || busy || !acknowledged || !target) return
           const chosen = chosenCandidate(target, selectedId)
           const targetId = validSessionId(chosen && chosen.sessionId)
           // The id must be a valid path segment at the moment of the request; a
@@ -1378,13 +1419,19 @@ window.__ModuleLoader__.load({
           }
           const seq = requestSeqRef.current + 1
           requestSeqRef.current = seq
+          busyRef.current = true
           setBusy(true)
           setError(null)
           performDelete(rt, targetId, t, () => {
-            if (mountedRef.current && requestSeqRef.current === seq) setTarget(null)
+            if (mountedRef.current && requestSeqRef.current === seq) {
+              busyRef.current = false
+              setBusy(false)
+              setTarget(null)
+            }
           }).catch((reason) => {
             // Keep the dialog open so the user sees the failure and can retry.
             if (!mountedRef.current || requestSeqRef.current !== seq) return
+            busyRef.current = false
             setBusy(false)
             setError(reason && reason.message ? reason.message : String(reason))
           })
@@ -1613,7 +1660,7 @@ window.__ModuleLoader__.load({
         target: 'session',
         order: 700,
         observe,
-        resolve: (target) => [{
+        resolve: (target) => (!target ? [] : [{
           id: 'delete',
           label: rt.translate('menu.delete'),
           icon: { key: CONTEXT_MENU_ICON_KEY },
@@ -1623,7 +1670,7 @@ window.__ModuleLoader__.load({
           run: () => {
             dispatchDeleteEvent(target.sessionId, target.displayTitle, lookupRunningState(target.sessionId, rt))
           },
-        }],
+        }]),
       }), 'session-delete: session context menu')
 
       // The header "…" menu is its own target family (`sessionHeader`), declared by
@@ -1634,7 +1681,7 @@ window.__ModuleLoader__.load({
         target: 'sessionHeader',
         order: 700,
         observe,
-        resolve: (target) => [{
+        resolve: (target) => (!target ? [] : [{
           id: 'delete',
           label: rt.translate('menu.delete'),
           icon: { key: CONTEXT_MENU_ICON_KEY },
@@ -1643,7 +1690,7 @@ window.__ModuleLoader__.load({
           run: () => {
             dispatchDeleteEvent(target.sessionId, null, lookupRunningState(target.sessionId, rt))
           },
-        }],
+        }]),
       }), 'session-delete: sessionHeader context menu')
     }
 
@@ -1706,19 +1753,34 @@ window.__ModuleLoader__.load({
         // Wait for `contextMenus` in case it activates after us, and mount the
         // legacy sidebar row slot only when `contextMenus` never becomes active.
         let modernMounted = false
+        let disposeLegacySidebar = null
+        const disposeEntry = (handle) => {
+          try {
+            if (typeof handle === 'function') handle()
+            else if (handle && typeof handle.dispose === 'function') handle.dispose()
+          } catch {
+            /* already disposed */
+          }
+        }
         ctx.inject(['contextMenus'], (scope) => {
           rt.services.contextMenus = serviceValue(scope, 'contextMenus')
           modernMounted = true
+          disposeEntry(disposeLegacySidebar)
+          disposeLegacySidebar = null
           registerSessionContextMenus(rt, scope, ctx.slots)
         })
         ctx.slots.inject(SIDEBAR_MENU_SLOT, () => {
           if (modernMounted || serviceValue(ctx, 'contextMenus')) return () => {}
-          return ctx.slots.register({
+          disposeLegacySidebar = ctx.slots.register({
             name: SIDEBAR_MENU_SLOT,
             id: SIDEBAR_MENU_ID,
             order: SIDEBAR_MENU_ORDER,
             ...seats(),
           }, makeSidebarDeleteMenuItem(rt))
+          return () => {
+            disposeEntry(disposeLegacySidebar)
+            disposeLegacySidebar = null
+          }
         })
       }
 

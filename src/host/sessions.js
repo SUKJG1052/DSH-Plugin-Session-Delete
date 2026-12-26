@@ -7,10 +7,19 @@ import { emptyProjectDirs, sessionLogScan } from './logs.js'
 import { gcOrphanAttachments } from './attachments.js'
 import { asStrings, deleteProjectionRowVerified, projectionCache } from './storage.js'
 
+function safeGet(ctx, name) {
+  if (!ctx || typeof ctx.get !== 'function') return { ok: true, value: undefined }
+  try {
+    return { ok: true, value: ctx.get(name) }
+  } catch (error) {
+    return { ok: false, value: undefined, error: errorCode(error) }
+  }
+}
+
 /** Lightweight `{sessionId, title, running}` list from the projection cache. */
 async function listSessions(ctx) {
   const sessions = []
-  const agents = ctx.get('agents')
+  const agents = safeGet(ctx, 'agents').value
   const { table } = projectionCache(ctx)
   if (!table || typeof table.entries !== 'function') return sessions
   try {
@@ -89,10 +98,40 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
 
   const stored = new Set(scan.dirs.map((entry) => entry.name))
 
+  const sessionsRes = safeGet(ctx, 'sessions')
+  let liveStateKnown = true
+  let liveSessions = null
+  if (!sessionsRes.ok) {
+    liveStateKnown = false
+    report.incomplete = true
+    report.failures.push({ part: 'sessions', id: null, error: sessionsRes.error })
+  } else if (sessionsRes.value && typeof sessionsRes.value.get !== 'function') {
+    liveStateKnown = false
+    report.incomplete = true
+    report.failures.push({ part: 'sessions', id: null, error: 'sessions-get-unavailable' })
+  } else {
+    liveSessions = sessionsRes.value || null
+  }
+  const isLiveSession = (id) => {
+    if (!liveSessions) return false
+    for (const variant of sessionIdVariants(id)) {
+      try {
+        if (liveSessions.get(variant) !== undefined) return true
+      } catch (error) {
+        report.incomplete = true
+        report.failures.push({ part: 'sessions', id, error: errorCode(error) })
+        return true
+      }
+    }
+    return false
+  }
+
   // Projection rows without a log. An absent service/domain means no rows; a
   // service that exists but throws is unknown and must leave the sweep incomplete.
   const projection = projectionCache(ctx)
-  if (projection.error) {
+  if (!liveStateKnown) {
+    // Live session status is unknown; never judge projection rows or accounting as orphans.
+  } else if (projection.error) {
     report.incomplete = true
     report.failures.push({ part: 'projcache', id: null, error: projection.error })
   } else if (projection.table && typeof projection.table.entries !== 'function') {
@@ -110,7 +149,7 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
     }
     for (const [id] of rows || []) {
       report.candidates.checked += 1
-      if (existsOnDisk(stored, id)) continue
+      if (existsOnDisk(stored, id) || isLiveSession(id)) continue
       report.candidates.projRows.push(id)
     }
     if (!dryRun && rows !== null) {
@@ -123,8 +162,14 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
   }
 
   // Ghost ids in the workspace accounting, through the registry when present.
-  const registry = ctx.get('workspaceRegistry')
-  if (registry) {
+  const regRes = safeGet(ctx, 'workspaceRegistry')
+  const registry = regRes.value
+  if (!liveStateKnown) {
+    // Live session status is unknown; skip accounting sweep.
+  } else if (!regRes.ok) {
+    report.incomplete = true
+    report.failures.push({ part: 'accounting', id: null, error: regRes.error })
+  } else if (registry) {
     let pinned = []
     let archived = []
     let workspaces = []
@@ -139,15 +184,27 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
       const members = []
       for (const workspace of workspaces) {
         let ids = []
-        try { ids = asStrings(workspace && workspace.sessionIds) } catch { continue }
+        try {
+          ids = asStrings(workspace && workspace.sessionIds)
+        } catch {
+          report.incomplete = true
+          report.failures.push({ part: 'accounting', id: workspace?.workspaceId || null, error: 'workspace-read-failed' })
+          continue
+        }
         for (const id of ids) members.push({ workspace, id })
       }
 
+      const seenAccounting = new Set()
       const accountingCandidates = [
         ...pinned.map((id) => ({ kind: 'pin', id })),
         ...archived.map((id) => ({ kind: 'archive', id })),
         ...members.map(({ id }) => ({ kind: 'workspace', id })),
-      ].filter((entry) => !existsOnDisk(stored, entry.id))
+      ].filter((entry) => {
+        const key = `${entry.kind}:${entry.id}`
+        if (seenAccounting.has(key)) return false
+        seenAccounting.add(key)
+        return !existsOnDisk(stored, entry.id) && !isLiveSession(entry.id)
+      })
 
       for (const entry of accountingCandidates) {
         report.candidates.accounting.push(entry)

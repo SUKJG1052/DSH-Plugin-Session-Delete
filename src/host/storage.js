@@ -23,9 +23,9 @@ import { setImmediate as tickImmediate } from 'node:timers/promises'
  * service exists but could not be read; an absent profile/domain is a fact.
  */
 function projectionCache(ctx) {
-  const storageDomain = ctx.get('storageDomain')
-  if (!storageDomain || typeof storageDomain.get !== 'function') return { table: null, error: null }
   try {
+    const storageDomain = ctx.get('storageDomain')
+    if (!storageDomain || typeof storageDomain.get !== 'function') return { table: null, error: null }
     const domain = storageDomain.get('session_projcache')
     if (!domain || typeof domain.table !== 'function') return { table: null, error: null }
     const table = domain.table('sessions')
@@ -189,7 +189,8 @@ function countWorkspaceMemberships(list, variants) {
  */
 async function cleanupWorkspaceAccounting(ctx, sessionId) {
   const variants = sessionIdVariants(sessionId)
-  const registry = ctx.get('workspaceRegistry')
+  let registry
+  try { registry = ctx.get('workspaceRegistry') } catch { registry = null }
   let removed = false
 
   if (registry) {
@@ -234,7 +235,8 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
 
   // 3. Raw fallback for profiles without the registry service (or when nothing
   //    above registered a change): write the accounting rows directly.
-  const storageDomain = ctx.get('storageDomain')
+  let storageDomain
+  try { storageDomain = ctx.get('storageDomain') } catch { return removed }
   if (!storageDomain || typeof storageDomain.get !== 'function') return removed
   let domain
   try {

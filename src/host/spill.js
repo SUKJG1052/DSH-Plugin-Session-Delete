@@ -29,7 +29,7 @@ function removeSpillDirs(ctx, sessionId) {
   const roots = new Set()
   try {
     const store = ctx.get('spillStore')
-    if (store && typeof store.root === 'string') roots.add(store.root)
+    if (store && typeof store.root === 'string' && store.root.trim() !== '') roots.add(store.root)
   } catch {
     /* service unavailable: the temp scan below still applies */
   }
@@ -43,7 +43,7 @@ function removeSpillDirs(ctx, sessionId) {
     for (const hash of hashes) {
       const dir = path.join(root, `session-${hash}`)
       try {
-        if (fs.statSync(dir).isDirectory()) {
+        if (fs.lstatSync(dir).isDirectory()) {
           fs.rmSync(dir, { recursive: true, force: true })
           removed += 1
         }

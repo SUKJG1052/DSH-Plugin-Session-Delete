@@ -74,7 +74,11 @@ const LOG_VERIFY_ROUNDS = 3
  */
 const inFlight = new Map()
 
-const deletionKey = (sessionId) => (sessionId.startsWith('session-') ? sessionId.slice('session-'.length) : sessionId)
+const deletionKey = (sessionId) => (
+  sessionId.startsWith('session-') && sessionId.length > 'session-'.length
+    ? sessionId.slice('session-'.length)
+    : sessionId
+)
 
 function claimDeletion(sessionId) {
   const key = deletionKey(sessionId)
@@ -163,7 +167,7 @@ function duplicateResult(sessionId) {
       scopeKind: null,
       scopeError: null,
     },
-    jobs: { killed: 0, failed: [] },
+    jobs: { killed: 0, settled: 0, failed: [], enumeration: 'not-applicable', attached: 0, notOwned: 0 },
     session: { present: false, detached: false, lease: 'not-applicable', leaseEvidence: 'not-run', attempts: 0, error: null },
     flushed: false,
     detached: false,
@@ -236,6 +240,14 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
       500,
       'live-state-unknown',
       { stage: 'probe', liveState: probe.liveState },
+    )
+  }
+  if (probe.exists === null) {
+    throw new DeleteError(
+      `cannot verify whether session ${sessionId} exists: the projection cache is unreadable`,
+      500,
+      'projection-state-unknown',
+      { stage: 'probe', projection: probe.projection },
     )
   }
   if (probe.exists === false) throw new DeleteError(`session not found: ${sessionId}`, 404, 'not-found')

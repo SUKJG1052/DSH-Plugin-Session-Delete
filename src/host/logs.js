@@ -9,6 +9,8 @@ import { encodeSegment, errorCode, readDirDetailed, sessionIdVariants, sessionsR
 
 /** Compressed-log ceiling: a huge log skips the scan instead of risking a giant decode. */
 const MAX_LOG_BYTES = 64 * 1024 * 1024
+/** Decompressed-log ceiling: stops a small zstd bomb from exhausting memory. */
+const MAX_DECODED_LOG_BYTES = 128 * 1024 * 1024
 
 /**
  * Persistent session logs: locate, read (decompress), delete.
@@ -95,7 +97,7 @@ function findSessionDirsDetailed(sessionId) {
     for (const name of wanted) {
       const candidate = path.join(root, project.name, name)
       try {
-        if (fs.statSync(candidate).isDirectory()) result.found.push(candidate)
+        if (fs.lstatSync(candidate).isDirectory()) result.found.push(candidate)
       } catch (error) {
         const code = errorCode(error)
         // Absent is a fact; anything else means the probe itself is unreliable.
@@ -138,8 +140,10 @@ function removeSessionDirs(sessionId) {
  * (a compressed payload can contain the magic by accident, and the real boundary
  * then decodes cleanly).
  */
-function decodeSessionLog(buffer) {
+function decodeSessionLog(buffer, { expectZstd = false } = {}) {
+  if (buffer.length === 0) return { text: '', complete: true }
   if (buffer.length < 4 || !buffer.subarray(0, 4).equals(ZSTD_MAGIC)) {
+    if (expectZstd) return { text: '', complete: false }
     return { text: buffer.toString('utf8'), complete: true }
   }
   // Node builds without the zstd API (older runtimes) cannot prove what the log
@@ -150,21 +154,28 @@ function decodeSessionLog(buffer) {
     positions.push(at)
   }
   const parts = []
+  let totalDecoded = 0
   let index = 0
   while (index < positions.length) {
+    const remaining = MAX_DECODED_LOG_BYTES - totalDecoded
+    if (remaining <= 0) return { text: Buffer.concat(parts).toString('utf8'), complete: false }
     let next = index + 1
     let decoded = null
     while (next <= positions.length) {
       const end = next < positions.length ? positions[next] : buffer.length
       try {
-        decoded = zlib.zstdDecompressSync(buffer.subarray(positions[index], end))
+        decoded = zlib.zstdDecompressSync(buffer.subarray(positions[index], end), { maxOutputLength: remaining })
         break
-      } catch {
+      } catch (error) {
+        if (error && error.code === 'ERR_BUFFER_TOO_LARGE') {
+          return { text: Buffer.concat(parts).toString('utf8'), complete: false }
+        }
         next += 1
         if (next - index > 64) break
       }
     }
     if (decoded === null) return { text: Buffer.concat(parts).toString('utf8'), complete: false }
+    totalDecoded += decoded.length
     parts.push(decoded)
     index = next
   }
@@ -220,7 +231,9 @@ function readLogTextFromDir(dir) {
       complete = false
       continue
     }
-    const decoded = decodeSessionLog(buffer)
+    const decoded = decodeSessionLog(buffer, {
+      expectZstd: entry.name.endsWith('.zstd') && typeof zlib.zstdDecompressSync === 'function',
+    })
     chunks.push(decoded.text)
     if (!decoded.complete) complete = false
   }

@@ -30,11 +30,11 @@
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.6.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.6.1
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.6.0` →「安装」→ 重启 DSH。
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.6.1` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
@@ -91,7 +91,7 @@ v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标
 v2.4.1 的宿主端模块化、客户端 runtime 化、安全网恢复与失败报告修复同样由 **DeepSeek V4.1 Flash** 完成并验证。
 v2.4.2 的 DSH 0.3.0-rc.3 兼容性核对、版本范围更新、回归测试与实际加载验证同样由 **DeepSeek V4.1 Flash** 完成；本版还纳入此前未发布的评审修复（实现者未记录）。
 v2.5.0 的根因初判、rc.3 与 rc.4 包差异核对及测试基线由 **DeepSeek V4.1 Flash** 完成；SemVer 范围恢复、客户端可选原语降级、回归测试补充、中英文文档更新、隔离实例实际删除与桌面端重新加载验证由 **DeepSeek Flash**（运行时模型路由 `deepseek-official/deepseek-flash`）完成。
-v2.6.0（DSH 0.4.0-alpha.1 适配与发布前评审修复）：0.4.0-alpha.1 适配由 **DeepSeek V4.1 Flash** 完成（`engines.dsh` 扩展为 `^0.3.0-rc.2 || ^0.4.0-alpha.1`、`stopSessionJobs` 三态枚举重写、`isMainSession` 对 `retainedBy.mainView` 与 `retainedFacets.conversation` 的判定补强、删除后跳转改用 `startSession()` 并移除失效的 `clearMain` 调用，以及 SemVer 交叉验证、30 项新增测试与 `plugin_manager` 实测）；发布前代码评审、边界缺陷与并发竞态修复（级联子会话 `limits` 透传、工作区记账变更判定、规范化 `visited` / `inFlight` 键、写租约探针剩余预算与变体拼法、日志大小 `statSync` 预检、Windows 目录型附件只读子文件清理、附件引用扫描异步让出事件循环、客户端 `dsh.sessions.current` 左边界匹配与弹窗并发/定时器清理）以及 6 项新增回归测试（`npm test` 3 套冒烟 + 93 项全绿）由 **Antigravity（Gemini）** 完成。维护者 **SUKJG1052** 负责需求、审阅与发布。
+v2.6.0（DSH 0.4.0-alpha.1 适配与发布前评审修复）：0.4.0-alpha.1 适配由 **DeepSeek V4.1 Flash** 完成（`engines.dsh` 扩展为 `^0.3.0-rc.2 || ^0.4.0-alpha.1`、`stopSessionJobs` 三态枚举重写、`isMainSession` 对 `retainedBy.mainView` 与 `retainedFacets.conversation` 的判定补强、删除后跳转改用 `startSession()` 并移除失效的 `clearMain` 调用，以及 SemVer 交叉验证、30 项新增测试与 `plugin_manager` 实测）；发布前代码评审、边界缺陷与并发竞态修复（级联子会话 `limits` 透传、工作区记账变更判定、规范化 `visited` / `inFlight` 键、写租约探针剩余预算与变体拼法、日志大小 `statSync` 预检、Windows 目录型附件只读子文件清理、附件引用扫描异步让出事件循环、客户端 `dsh.sessions.current` 左边界匹配与弹窗并发/定时器清理）以及 6 项新增回归测试（`npm test` 3 套冒烟 + 93 项全绿）由 **Antigravity（Gemini）** 完成。v2.6.1（深度审计与安全性/可靠性修复）：弹窗首次删除后 `busyRef` 锁死修复、附件符号链接 `chmod` 加固（`0o700`/`0o600` 并跳过符号链接）与跨桶新鲜度判定、损坏 `.jsonl.zstd` 识别与 zstd 解压上限（128 MiB）、`stopSessionJobs` 归属与去重修复、`sweepOrphans` 保护未落盘活会话、`agents.get` / `probe.exists` / 租约变体预算 fail-closed 加固、补齐 `duplicateResult.jobs` 0.4.0 字段、客户端 `genui` 短 id 边界 / 空 `childSessionId` / 延迟到达 `contextMenus` 注销旧菜单项修复，以及 11 项新增回归测试（`npm test` 3 套冒烟 + 104 项全绿）由 **Antigravity（Gemini）** 完成。维护者 **SUKJG1052** 负责需求、审阅与发布。
 
 [English version →](README.en.md)
 

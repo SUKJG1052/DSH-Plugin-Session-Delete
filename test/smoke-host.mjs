@@ -697,5 +697,6 @@ console.log('host delete chain')
   check('keeps the live session registered', state.sessions.has(TARGET))
 }
 
+rmSync(TMP, { recursive: true, force: true })
 console.log(failures === 0 ? '\nsmoke-host: all checks passed' : `\nsmoke-host: ${failures} check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

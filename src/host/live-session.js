@@ -116,9 +116,12 @@ function stopSessionJobs(ctx, sessionId) {
   // entirely) would otherwise hand the same job back twice and the second
   // `kill()` would report `already-finished`, inflating `settled`. Inspecting
   // each distinct job id once keeps the counters a factual account.
-  const seen = new Set()
+  const variants = sessionIdVariants(sessionId)
+  const variantSet = new Set(variants)
+  const seenOwned = new Set()
+  const seenNotOwned = new Set()
   let enumerated = true
-  for (const variant of sessionIdVariants(sessionId)) {
+  for (const variant of variants) {
     let listed
     try {
       listed = jobs.list(variant)
@@ -143,15 +146,18 @@ function stopSessionJobs(ctx, sessionId) {
         report.failed.push({ id: variant, error: 'job-view-shape-invalid' })
         continue
       }
-      if (seen.has(job.id)) continue
-      seen.add(job.id)
       // `list(caller)` returns caller-OWNED and UNOWNED jobs. Anything whose
-      // owner is not this exact spelling is not ours to stop — killing it
-      // would reach into another session's work, so it is only counted.
-      if (job.owner !== variant) {
-        report.notOwned += 1
+      // owner is not one of this session's spellings is not ours to stop —
+      // killing it would reach into another session's work, so it is only counted.
+      if (!variantSet.has(job.owner)) {
+        if (!seenNotOwned.has(job.id)) {
+          seenNotOwned.add(job.id)
+          report.notOwned += 1
+        }
         continue
       }
+      if (seenOwned.has(job.id)) continue
+      seenOwned.add(job.id)
       if (!LIVE_JOB_STATUS.has(job.status)) continue
       // Evidence that attached work was seen through `list` itself; recorded so
       // a future reader can prove `detach()` was never needed.
@@ -163,7 +169,7 @@ function stopSessionJobs(ctx, sessionId) {
       }
       let outcome
       try {
-        outcome = jobs.kill(job.id, variant, 'session deleted')
+        outcome = jobs.kill(job.id, job.owner, 'session deleted')
       } catch (error) {
         report.failed.push({ id: job.id, error: errorCode(error) })
         continue
@@ -217,7 +223,13 @@ async function stopLiveWork(ctx, sessionId, limits) {
   }
   const warnings = []
   if (jobs.enumeration === 'unavailable') warnings.push('job-enumeration-unavailable')
-  const agents = ctx.get('agents')
+  let agents
+  try {
+    agents = ctx.get('agents')
+  } catch {
+    warnings.push('agent-registry-unavailable')
+    return { blocked: 'agent-registry-unavailable', agent, jobs, warnings }
+  }
   if (!agents) return { blocked: null, agent, jobs, warnings }
   if (typeof agents.get !== 'function') {
     warnings.push('agent-registry-unavailable')
@@ -227,7 +239,12 @@ async function stopLiveWork(ctx, sessionId, limits) {
   let live = null
   let matchedId = null
   for (const variant of sessionIdVariants(sessionId)) {
-    try { live = agents.get(variant) } catch { live = null }
+    try {
+      live = agents.get(variant)
+    } catch {
+      warnings.push('agent-registry-unavailable')
+      return { blocked: 'agent-registry-unavailable', agent, jobs, warnings }
+    }
     if (live) {
       matchedId = variant
       break
@@ -334,8 +351,6 @@ async function flushSessionIfLive(ctx, sessionId) {
  * states those removals instead of claiming that nothing at all was deleted.
  */
 function detachLiveSession(ctx, sessionId, cascade = null) {
-  const sessions = ctx.get('sessions')
-  if (!sessions) return false
   const failDetach = (message, failure) => {
     const childrenRemoved = cascade ? Number(cascade.childSessions) || 0 : 0
     const tasksRemoved = cascade && cascade.schedules ? Number(cascade.schedules.deleted) || 0 : 0
@@ -354,6 +369,13 @@ function detachLiveSession(ctx, sessionId, cascade = null) {
       },
     )
   }
+  let sessions
+  try {
+    sessions = ctx.get('sessions')
+  } catch (error) {
+    failDetach(`session ${sessionId} could not be checked in the live store`, errorCode(error))
+  }
+  if (!sessions) return false
   const store = sessions.store
   if (!store || typeof store.get !== 'function') {
     let liveEntry = false
@@ -379,7 +401,7 @@ function detachLiveSession(ctx, sessionId, cascade = null) {
     try { entry = store.get(variant) } catch (error) {
       failDetach(`session ${sessionId} could not be read from the live store`, errorCode(error))
     }
-    if (entry === undefined) continue
+    if (entry === undefined || entry === null) continue
     let failure = null
     if (typeof entry.detach === 'function') {
       try {
@@ -557,7 +579,10 @@ async function verifySessionRelease(ctx, sessionId, detached, options = {}) {
     const alternates = sessionIdVariants(sessionId).filter((variant) => variant !== sessionId)
     for (const variant of alternates) {
       const remaining = deadline - Date.now()
-      if (remaining <= 0) break
+      if (remaining <= 0) {
+        probe = { lease: 'unconfirmed', leaseEvidence: 'write-open-probe', attempts: probe.attempts, error: 'write-open-timeout' }
+        break
+      }
       const alt = await probePersistenceWriteLease(persistence, variant, remaining)
       if (alt.lease !== 'not-applicable' || alt.leaseEvidence !== 'no-stored-artifact') {
         probe = { ...alt, attempts: probe.attempts + alt.attempts }

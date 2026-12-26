@@ -35,7 +35,13 @@ function emptyCascadeReport() {
 /** Delete every scheduled task that names this session (it would fire into nothing). */
 async function cleanupSchedules(ctx, sessionId) {
   const report = emptyCascadeReport()
-  const schedule = ctx.get('schedule')
+  let schedule
+  try {
+    schedule = ctx.get('schedule')
+  } catch (error) {
+    report.failed.push({ id: null, stage: 'service', error: errorCode(error) })
+    return report
+  }
   if (!schedule || typeof schedule.catalog !== 'function' || typeof schedule.edit !== 'function') return report
   report.available = true
 
@@ -106,7 +112,13 @@ async function cleanupSchedules(ctx, sessionId) {
  */
 async function cleanupSubagents(ctx, sessionId, deleteChild, options = {}) {
   const report = emptyCascadeReport()
-  const subagents = ctx.get('subagents')
+  let subagents
+  try {
+    subagents = ctx.get('subagents')
+  } catch (error) {
+    report.failed.push({ id: null, stage: 'service', error: errorCode(error) })
+    return report
+  }
   if (!subagents || typeof subagents.listDescendants !== 'function') return report
   report.available = true
   const requestedLimit = Number.isFinite(options.limit) && options.limit >= 0

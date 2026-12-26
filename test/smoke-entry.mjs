@@ -208,5 +208,6 @@ const retriedBody = await retried.json()
 check('retry through the route succeeds after the agent is gone', retried.status === 200 && retriedBody.ok === true && retriedBody.complete === true, JSON.stringify(retriedBody))
 check('the successful retry removes the previously kept log', !existsSync(stuckDir))
 
+rmSync(TMP, { recursive: true, force: true })
 console.log(failures === 0 ? '\nsmoke-entry: all checks passed' : `\nsmoke-entry: ${failures} check(s) failed`)
 process.exit(failures === 0 ? 0 : 1)

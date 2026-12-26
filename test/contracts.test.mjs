@@ -131,7 +131,11 @@ function createStatefulReact() {
       return { type, props: merged }
     },
     useState: (init) => slot(init),
-    useRef: (init) => ({ current: init }),
+    useRef: (init) => {
+      const key = `${cursor.path}#${cursor.index++}`
+      if (!store.has(key)) store.set(key, { current: init })
+      return store.get(key)
+    },
     useCallback: (fn) => fn,
     useEffect: (fn) => { cursor.effects.push(fn) },
   }
