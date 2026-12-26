@@ -192,11 +192,14 @@ async function deleteSessionCore(ctx, rawId, options = {}) {
   if (sessionId === null) {
     throw new DeleteError(`invalid session id: ${String(rawId).slice(0, 80)}`, 400, 'invalid-id')
   }
+  const key = deletionKey(sessionId)
   const visited = options.visited instanceof Set ? options.visited : new Set()
-  if (visited.has(sessionId)) return duplicateResult(sessionId)
+  if (visited.has(sessionId) || visited.has(key) || visited.has(`session-${key}`)) {
+    return duplicateResult(sessionId)
+  }
 
   claimDeletion(sessionId)
-  visited.add(sessionId)
+  visited.add(key)
   try {
     return await runDeletion(ctx, sessionId, {
       visited,
@@ -256,7 +259,7 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
     const childResults = []
     const childBudget = Math.max(0, MAX_CASCADE_SESSIONS - visited.size)
     cascade.subagents = await cleanupSubagents(ctx, sessionId, async (childId) => {
-      const child = await deleteSessionCore(ctx, childId, { visited, cascade: false, limits })
+      const child = await deleteSessionCore(ctx, childId, { visited, cascade: false, ...limits })
       childResults.push(child)
       if (child && child.sessionId && !child.duplicate) cascade.deletedChildIds.push(child.sessionId)
       return child
@@ -386,7 +389,7 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
     warnings.push('spill-cleanup-failed')
   }
   try {
-    residue.attachments = gcSessionAttachments(sessionId, attachmentHashes)
+    residue.attachments = await gcSessionAttachments(sessionId, attachmentHashes)
   } catch {
     warnings.push('attachment-cleanup-failed')
   }

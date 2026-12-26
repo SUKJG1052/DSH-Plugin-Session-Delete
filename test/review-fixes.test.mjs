@@ -19,6 +19,8 @@ import { encodeSegment } from '../src/host/core.js'
 import { deleteSessionCore } from '../src/host/delete-session.js'
 import { readLogTextFromDir } from '../src/host/logs.js'
 import { sweepOrphans } from '../src/host/sessions.js'
+import { cleanupWorkspaceAccounting } from '../src/host/storage.js'
+import vm from 'node:vm'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const PROJECT = '--C-Users-review-fixes-project--'
@@ -687,5 +689,205 @@ describe('评审修复回归：运行时形状与版本断言', { concurrency: f
       assert.match(error?.message || '', /entry table/)
       assert.equal(existsSync(dir), true)
     })
+  })
+})
+
+describe('评审修复回归：边界条件与竞态修复', () => {
+  test('级联删除子会话时透传自定义 limits，不再静默回退 15 秒默认超时', async () => {
+    await withTemporaryHome(async (home) => {
+      const parent = 'parent-limits-test'
+      const child = 'child-limits-stuck'
+      writeSession(home, parent)
+      writeSession(home, child)
+      const stuckAgent = { cancel() {}, whenIdle: () => new Promise(() => {}) }
+      const ctx = {
+        get(name) {
+          if (name === 'agents') return { get: (id) => (id === child ? stuckAgent : undefined) }
+          if (name === 'subagents') {
+            return { listDescendants: async () => [{ kind: 'child', id: child }] }
+          }
+          return undefined
+        },
+      }
+      const started = Date.now()
+      const result = await deleteSessionCore(ctx, parent, { stopTimeoutMs: 40 })
+      const elapsed = Date.now() - started
+      assert.equal(result.ok, true)
+      assert.equal(result.complete, false)
+      assert.ok(elapsed < 1000, `expected child timeout near 40ms, took ${elapsed}ms`)
+      assert.ok(result.failures.some((item) => item.stage === 'subagent' && item.id === child))
+    })
+  })
+
+  test('cleanupWorkspaceAccounting：detachSession 失败时不误报 removed=true，原地变更成功时正确报 true', async () => {
+    // 1. detachSession 抛错且列表未变：必须返回 false
+    const failingWorkspace = {
+      sessionIds: ['ws-fail-target'],
+      async detachSession() { throw new Error('detach failed') },
+    }
+    const failCtx = {
+      get(name) {
+        if (name === 'workspaceRegistry') {
+          return { list: () => [failingWorkspace], pinnedSessionIds: [], archivedSessionIds: [] }
+        }
+        return undefined
+      },
+    }
+    assert.equal(await cleanupWorkspaceAccounting(failCtx, 'ws-fail-target'), false)
+
+    // 2. workspace.sessionIds 原地 splice 变更：必须返回 true
+    const mutableWorkspace = {
+      sessionIds: ['ws-mut-target', 'ws-other'],
+      async detachSession(id) {
+        const idx = this.sessionIds.indexOf(id)
+        if (idx >= 0) this.sessionIds.splice(idx, 1)
+      },
+    }
+    const okCtx = {
+      get(name) {
+        if (name === 'workspaceRegistry') {
+          return { list: () => [mutableWorkspace], pinnedSessionIds: [], archivedSessionIds: [] }
+        }
+        return undefined
+      },
+    }
+    assert.equal(await cleanupWorkspaceAccounting(okCtx, 'ws-mut-target'), true)
+    assert.deepEqual(mutableWorkspace.sessionIds, ['ws-other'])
+  })
+
+  test('visited 与 inFlight 规范键一致：父会话为 session- 前缀而子项返回裸 id 时按 duplicate 跳过而非 409', async () => {
+    await withTemporaryHome(async (home) => {
+      const parent = 'session-same-key-1'
+      writeSession(home, parent)
+      const ctx = {
+        get(name) {
+          if (name === 'subagents') {
+            return { listDescendants: async () => [{ kind: 'child', id: 'same-key-1' }] }
+          }
+          return undefined
+        },
+      }
+      const result = await deleteSessionCore(ctx, parent)
+      assert.equal(result.ok, true)
+      assert.equal(result.complete, true)
+      assert.equal(result.failures.length, 0)
+      assert.ok(result.skipped.some((item) => item.stage === 'subagent' && item.id === 'same-key-1' && item.reason === 'duplicate'))
+    })
+  })
+
+  test('写租约探针：handle.close() 遵守剩余预算，且主拼法 not-found 时继续探查变体拼法', async () => {
+    await withTemporaryHome(async (home) => {
+      const target = 'session-alt-lease'
+      const bare = 'alt-lease'
+      writeSession(home, bare)
+      let bareCalls = 0
+      const persistence = {
+        async open(id, mode) {
+          assert.equal(mode, 'write')
+          if (id === target) throw namedError('SessionPersistenceNotFoundError', 'not found under prefixed id')
+          if (id === bare) {
+            bareCalls += 1
+            if (bareCalls === 1) throw namedError('SessionAlreadyOwnedError', 'still owned under bare id')
+            return { async close() {} }
+          }
+          throw namedError('SessionPersistenceNotFoundError', 'unknown')
+        },
+      }
+      const { ctx } = createLiveContext(home, target, { persistence })
+      const result = await deleteSessionCore(ctx, target, { releaseTimeoutMs: 500 })
+      assert.equal(result.ok, true)
+      assert.equal(result.session.lease, 'released')
+      assert.equal(bareCalls, 2)
+    })
+
+    // close() 卡死时总耗时受 releaseTimeoutMs 限制，不会翻倍
+    await withTemporaryHome(async (home) => {
+      const target = 'close-budget-target'
+      writeSession(home, target)
+      let calls = 0
+      const persistence = {
+        async open() {
+          calls += 1
+          if (calls === 1) {
+            await sleep(40)
+            throw namedError('SessionAlreadyOwnedError', 'closing')
+          }
+          return { close: () => new Promise(() => {}) }
+        },
+      }
+      const { ctx } = createLiveContext(home, target, { persistence })
+      const started = Date.now()
+      const error = await expectReject(deleteSessionCore(ctx, target, { releaseTimeoutMs: 120 }))
+      const elapsed = Date.now() - started
+      assert.equal(error?.status, 409)
+      assert.equal(error?.details?.session?.error, 'probe-close-timeout')
+      assert.ok(elapsed < 220, `expected bounded close timeout near 120ms, took ${elapsed}ms`)
+    })
+  })
+
+  test('目录型附件 files/<xx>/<hash> 内含只读子文件（0o444）时也能成功清理', async () => {
+    await withTemporaryHome(async (home) => {
+      const target = 'ro-file-dir-target'
+      const hash = 'a'.repeat(64)
+      writeSession(home, target, [{ type: 'message', text: `sha256:${hash}` }])
+      const filesDir = join(home, 'attachments', 'v1', 'files', hash.slice(0, 2), hash)
+      mkdirSync(filesDir, { recursive: true })
+      const aliasFile = join(filesDir, 'report.txt')
+      writeFileSync(aliasFile, 'hello')
+      utimesSync(aliasFile, OLD, OLD)
+      utimesSync(filesDir, OLD, OLD)
+      fs.chmodSync(aliasFile, 0o444)
+
+      const result = await deleteSessionCore({ get: () => undefined }, target)
+      assert.equal(result.ok, true)
+      assert.equal(result.complete, true)
+      assert.equal(existsSync(filesDir), false)
+    })
+  })
+
+  test('客户端 clearClientSessionState：短 id 不误删 dsh.sessions.current 中包含尾数或其它字段的会话', () => {
+    const storage = new Map([
+      ['dsh.sessions.current', JSON.stringify({ sessionId: 'session-21', version: 1 })],
+      ['dsh.conversation.1', 'draft-1'],
+      ['dsh.conversation.21', 'draft-21'],
+    ])
+    const localStorage = {
+      get length() { return storage.size },
+      key: (index) => Array.from(storage.keys())[index] ?? null,
+      getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: (key) => storage.delete(key),
+    }
+    let loaded = null
+    const sandbox = {
+      window: { localStorage, addEventListener() {}, removeEventListener() {}, dispatchEvent() {} },
+      setTimeout,
+      clearTimeout,
+      fetch: async () => ({ ok: false }),
+      __ModuleLoader__: { load(spec) { loaded = spec } },
+    }
+    sandbox.window.__ModuleLoader__ = sandbox.__ModuleLoader__
+    const source = readFileSync(join(ROOT, 'src', 'client.js'), 'utf8')
+    vm.runInNewContext(source, sandbox)
+    const mod = loaded.factory((id) => {
+      if (id === 'react') {
+        return { createElement: () => null, useState: () => [null, () => {}], useEffect: () => {}, useCallback: (fn) => fn, useRef: (v) => ({ current: v }) }
+      }
+      throw new Error(`unexpected require: ${id}`)
+    })
+
+    mod.__test.clearClientSessionState('1')
+    assert.equal(storage.has('dsh.conversation.1'), false)
+    assert.equal(storage.has('dsh.conversation.21'), true)
+    assert.equal(storage.has('dsh.sessions.current'), true)
+
+    // 纯文本旧格式同样要求左边界：session-21 不应被 1 误删，session-1 应被删除
+    storage.set('dsh.sessions.current', 'session-21')
+    mod.__test.clearClientSessionState('1')
+    assert.equal(storage.has('dsh.sessions.current'), true)
+
+    storage.set('dsh.sessions.current', 'session-1')
+    mod.__test.clearClientSessionState('1')
+    assert.equal(storage.has('dsh.sessions.current'), false)
   })
 })

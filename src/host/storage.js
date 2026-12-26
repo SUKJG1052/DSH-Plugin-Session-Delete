@@ -165,7 +165,8 @@ function workspaceList(registry) {
   }
 }
 
-function detachedEverywhere(list, variants) {
+function countWorkspaceMemberships(list, variants) {
+  let count = 0
   for (const workspace of list || []) {
     let ids = []
     try {
@@ -173,9 +174,11 @@ function detachedEverywhere(list, variants) {
     } catch {
       continue
     }
-    if (variants.some((variant) => ids.includes(variant))) return false
+    for (const variant of variants) {
+      if (ids.includes(variant)) count += 1
+    }
   }
-  return true
+  return count
 }
 
 /**
@@ -192,6 +195,7 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
   if (registry) {
     // 1. Workspace ownership: detach the session from every workspace that lists it.
     const before = workspaceList(registry)
+    const membershipCountBefore = countWorkspaceMemberships(before, variants)
     for (const workspace of before) {
       if (!workspace || typeof workspace.detachSession !== 'function') continue
       let ids = []
@@ -209,7 +213,6 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
         }
       }
     }
-    if (!detachedEverywhere(before, variants)) removed = true
 
     // 2. Global pin / archive sets: verify by re-reading, not by "no throw".
     const pinnedBefore = pinnedSet(registry)
@@ -226,7 +229,7 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
     const archivedAfter = archivedSet(registry)
     if (variants.some((variant) => pinnedBefore.includes(variant) && !pinnedAfter.includes(variant))) removed = true
     if (variants.some((variant) => archivedBefore.includes(variant) && !archivedAfter.includes(variant))) removed = true
-    if (detachedEverywhere(workspaceList(registry), variants) && !detachedEverywhere(before, variants)) removed = true
+    if (membershipCountBefore > countWorkspaceMemberships(workspaceList(registry), variants)) removed = true
   }
 
   // 3. Raw fallback for profiles without the registry service (or when nothing

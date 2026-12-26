@@ -321,9 +321,9 @@ async function flushSessionIfLive(ctx, sessionId) {
  * entry's `detach` capability live on the concrete SessionStore, while the
  * `enter()` closure is a local variable of the agent factory. This module
  * therefore uses the private entry capability. `engines.dsh` is
- * `^0.4.0-alpha.1` (the 0.4 minor line) so compatible releases are not refused
- * at load time; the capability and shape checks here remain the fail-closed
- * boundary for any release whose private layout differs. It is NOT the deferred
+ * `^0.3.0-rc.2 || ^0.4.0-alpha.1` (the 0.3 and 0.4 minor lines) so compatible
+ * releases are not refused at load time; the capability and shape checks here
+ * remain the fail-closed boundary for any release whose private layout differs. It is NOT the deferred
  * `enter()` closure: calling it while an append is in progress would bypass
  * the store's deferral, which is why `stopLiveWork` must confirm idle first. A
  * raw `store.delete()` is never used as a fallback — it would drop the entry
@@ -482,7 +482,8 @@ async function probePersistenceWriteLease(persistence, sessionId, timeoutMs) {
     if (!handle || typeof handle.close !== 'function') {
       return { lease: 'unknown', leaseEvidence: 'write-open-probe', attempts, error: 'probe-handle-unclosable' }
     }
-    const closed = await settleWithin(() => handle.close(), timeoutMs)
+    const closeBudget = Math.max(1, deadline - Date.now())
+    const closed = await settleWithin(() => handle.close(), closeBudget)
     if (closed.timedOut) {
       return { lease: 'unconfirmed', leaseEvidence: 'write-open-probe', attempts, error: 'probe-close-timeout' }
     }
@@ -550,7 +551,21 @@ async function verifySessionRelease(ctx, sessionId, detached, options = {}) {
     return { present: false, detached, lease: 'not-applicable', leaseEvidence: 'no-persistence-service', attempts: 0, error: null }
   }
 
-  const probe = await probePersistenceWriteLease(persistence, sessionId, timeoutMs)
+  const deadline = Date.now() + timeoutMs
+  let probe = await probePersistenceWriteLease(persistence, sessionId, timeoutMs)
+  if (probe.lease === 'not-applicable' && probe.leaseEvidence === 'no-stored-artifact') {
+    const alternates = sessionIdVariants(sessionId).filter((variant) => variant !== sessionId)
+    for (const variant of alternates) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      const alt = await probePersistenceWriteLease(persistence, variant, remaining)
+      if (alt.lease !== 'not-applicable' || alt.leaseEvidence !== 'no-stored-artifact') {
+        probe = { ...alt, attempts: probe.attempts + alt.attempts }
+        break
+      }
+      probe = { ...probe, attempts: probe.attempts + alt.attempts }
+    }
+  }
   // A concurrent resume could publish the id while the probe handle was being
   // closed. Re-read the public registry and refuse if the session came back.
   registry = readPresent()

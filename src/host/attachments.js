@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { setImmediate as tickImmediate } from 'node:timers/promises'
 import { attachmentsRoot, encodeSegment, errorCode, readDirSafe, sessionIdVariants } from './core.js'
 import { findSessionDirsDetailed, readLogTextFromDir, sessionLogScan } from './logs.js'
 
@@ -37,7 +38,7 @@ function sessionAttachmentHashes(sessionId) {
  * nothing may be deleted then, because "absent from a partial scan" does not
  * prove "unreferenced".
  */
-function referencedAttachmentHashes(excludeNames, budgetMs) {
+async function referencedAttachmentHashes(excludeNames, budgetMs) {
   const scan = sessionLogScan()
   if (!scan.complete) return null
   const referenced = new Set()
@@ -48,8 +49,11 @@ function referencedAttachmentHashes(excludeNames, budgetMs) {
     if (exclude.has(entry.name)) continue
     const log = readLogTextFromDir(entry.dir)
     if (!log.complete) return null
-    if (!log.sawLog) continue
-    for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
+    if (log.sawLog) {
+      for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
+    }
+    // Yield between session logs so a large history cannot starve the event loop.
+    await tickImmediate()
   }
   return referenced
 }
@@ -100,11 +104,16 @@ function attachmentBlobAgeMs(hash) {
  * and Node 24's `fs.rmSync` reports EPERM for such files. Best-effort: the
  * following rm reports the real outcome.
  */
-function makeDeletable(target) {
+function makeDeletable(target, isDir = false) {
   try {
     fs.chmodSync(target, 0o777)
   } catch {
     /* absent or already writable */
+  }
+  if (!isDir) return
+  for (const entry of readDirSafe(target)) {
+    // `entry.isDirectory()` is false for symlinks, so recursion never crosses them.
+    makeDeletable(path.join(target, entry.name), entry.isDirectory())
   }
 }
 
@@ -112,8 +121,9 @@ function makeDeletable(target) {
 function removeBlobPath(target) {
   try {
     const stat = fs.lstatSync(target)
-    makeDeletable(target)
-    if (stat.isDirectory()) fs.rmSync(target, { recursive: true, force: true })
+    const isDir = stat.isDirectory()
+    makeDeletable(target, isDir)
+    if (isDir) fs.rmSync(target, { recursive: true, force: true })
     else fs.rmSync(target, { force: true })
     return { removed: true, error: null, missing: false }
   } catch (error) {
@@ -162,7 +172,7 @@ function removeEmptyAttachmentDirs() {
  * @returns `{ candidates, removed, keptReferenced, keptFresh, skipped }`; `skipped`
  *   means a scan was incomplete, so nothing was deleted.
  */
-function gcSessionAttachments(sessionId, hashes) {
+async function gcSessionAttachments(sessionId, hashes) {
   const result = { candidates: hashes ? hashes.size : 0, removed: 0, keptReferenced: 0, keptFresh: 0, skipped: false, failures: [] }
   if (!(hashes instanceof Set)) {
     // The session's own references are unknown: deleting any blob would be a guess.
@@ -176,7 +186,7 @@ function gcSessionAttachments(sessionId, hashes) {
     for (const variant of sessionIdVariants(sessionId)) {
       try { excludeNames.push(encodeSegment(variant)) } catch { /* skip empty */ }
     }
-    referenced = referencedAttachmentHashes(excludeNames, REFERENCE_SCAN_BUDGET_MS)
+    referenced = await referencedAttachmentHashes(excludeNames, REFERENCE_SCAN_BUDGET_MS)
   } catch {
     result.skipped = true
     return result
@@ -210,7 +220,7 @@ function gcSessionAttachments(sessionId, hashes) {
  *
  * @param [options.dryRun] report candidates without deleting anything.
  */
-function gcOrphanAttachments({ dryRun = false } = {}) {
+async function gcOrphanAttachments({ dryRun = false } = {}) {
   const report = {
     dryRun,
     scannedLogs: 0,
@@ -244,9 +254,11 @@ function gcOrphanAttachments({ dryRun = false } = {}) {
       report.reason = `log not fully readable: ${entry.name}`
       return report
     }
-    if (!log.sawLog) continue
-    report.scannedLogs += 1
-    for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
+    if (log.sawLog) {
+      report.scannedLogs += 1
+      for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
+    }
+    await tickImmediate()
   }
   report.referenced = referenced.size
   for (const sub of BLOB_DIRS) {

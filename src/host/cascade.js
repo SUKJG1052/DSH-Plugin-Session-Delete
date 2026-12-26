@@ -129,11 +129,12 @@ async function cleanupSubagents(ctx, sessionId, deleteChild, options = {}) {
       report.failed.push({ id: null, stage: 'list-descendants', error: 'invalid-descendant' })
       continue
     }
-    if (seen.has(entry.id)) {
+    const seenKey = (entry.id.startsWith('session-') ? entry.id.slice('session-'.length) : entry.id) || entry.id
+    if (seen.has(seenKey)) {
       report.skipped.push({ id: entry.id, reason: 'duplicate' })
       continue
     }
-    seen.add(entry.id)
+    seen.add(seenKey)
     // A diagnostic names a branch the traversal could not descend into. For
     // corrupt/unavailable sessions its descendants are unknown, so skipping it
     // would let a parent with a partially cleaned subtree still say complete.

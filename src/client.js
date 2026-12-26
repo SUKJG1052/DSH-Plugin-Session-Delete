@@ -853,8 +853,8 @@ window.__ModuleLoader__.load({
       const bare = bareSessionId(rawSessionId)
       const forms = idForms(rawSessionId)
       const suffix = 'session-' + String(bare).toLowerCase()
-      const token = new RegExp('(?:session-)?' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
-      const prefixedToken = new RegExp('session-' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
+      const token = new RegExp('(?:^|[^0-9a-z_-])(?:session-)?' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
+      const prefixedToken = new RegExp('(?:^|[^0-9a-z_-])session-' + escapeRegExp(bare) + '(?![0-9a-z_-])', 'i')
       return {
         key: (key) => {
           if (typeof key !== 'string') return false
@@ -929,11 +929,13 @@ window.__ModuleLoader__.load({
             if (parsed && typeof parsed === 'object') {
               matchesCurrent = idForms(rawSessionId).has(String(parsed.sessionId || '').toLowerCase())
                 || Boolean(parsed.subagentAddress && idForms(rawSessionId).has(String(parsed.subagentAddress.childSessionId || '').toLowerCase()))
+            } else {
+              matchesCurrent = match.selectionValue(current)
             }
           } catch {
             matchesCurrent = match.selectionValue(current)
           }
-          if (matchesCurrent || match.selectionValue(current)) {
+          if (matchesCurrent) {
             store.removeItem(CURRENT_SESSION_KEY)
             removed += 1
           }
@@ -1020,8 +1022,8 @@ window.__ModuleLoader__.load({
      * authoritative, non-empty session list.
      */
     function scheduleStaleClientStateSweep() {
-      if (typeof setTimeout !== 'function') return
-      setTimeout(() => {
+      if (typeof setTimeout !== 'function') return () => {}
+      const timer = setTimeout(() => {
         try {
           Promise.resolve(fetch(API_LIST))
             .then((response) => (response && response.ok ? response.json() : null))
@@ -1033,6 +1035,9 @@ window.__ModuleLoader__.load({
           /* fetch unavailable */
         }
       }, 4000)
+      return () => {
+        if (typeof clearTimeout === 'function') clearTimeout(timer)
+      }
     }
 
     // ============================================================================
@@ -1174,7 +1179,10 @@ window.__ModuleLoader__.load({
      */
     function lookupOnHost(want, settle) {
       Promise.resolve(fetch(API_LIST))
-        .then((response) => response.json())
+        .then((response) => {
+          if (!response || !response.ok) throw new Error('list unavailable')
+          return response.json()
+        })
         .then((data) => {
           if (!data || !data.ok || !Array.isArray(data.sessions)) {
             settle({ status: 'not-found', sessionId: null, title: want, running: false, candidates: [] })
@@ -1305,6 +1313,15 @@ window.__ModuleLoader__.load({
         const [acknowledged, setAcknowledged] = useState(false)
         const [busy, setBusy] = useState(false)
         const [error, setError] = useState(null)
+        const busyRef = useRef(false)
+        busyRef.current = busy
+        const requestSeqRef = useRef(0)
+        const mountedRef = useRef(true)
+
+        useEffect(() => {
+          mountedRef.current = true
+          return () => { mountedRef.current = false }
+        }, [])
 
         const openWith = useCallback((resolved) => {
           setTarget(resolved || null)
@@ -1316,7 +1333,12 @@ window.__ModuleLoader__.load({
 
         useEffect(() => {
           const handler = (event) => {
+            // Never clobber an in-flight delete; its completion would close or
+            // report errors against the newly opened target.
+            if (busyRef.current) return
             const detail = event && event.detail ? event.detail : {}
+            const seq = requestSeqRef.current + 1
+            requestSeqRef.current = seq
             const resolved = resolveTargetFromStore(detail, sessionSnapshotOf(rt.services.sessions))
             // 'unknown' means the store has not loaded: the host list decides.
             if (resolved && resolved.status !== 'unknown') {
@@ -1325,7 +1347,10 @@ window.__ModuleLoader__.load({
             }
             const want = normalizeTitle(detail.title)
             if (!want) return
-            lookupOnHost(want, openWith)
+            lookupOnHost(want, (result) => {
+              if (!mountedRef.current || busyRef.current || requestSeqRef.current !== seq) return
+              openWith(result)
+            })
           }
           window.addEventListener(EVENT, handler)
           return () => window.removeEventListener(EVENT, handler)
@@ -1333,6 +1358,7 @@ window.__ModuleLoader__.load({
 
         const close = useCallback(() => {
           if (busy) return
+          requestSeqRef.current += 1
           setTarget(null)
           setError(null)
         }, [busy])
@@ -1350,10 +1376,15 @@ window.__ModuleLoader__.load({
             setError(t('dialog.staleTarget'))
             return
           }
+          const seq = requestSeqRef.current + 1
+          requestSeqRef.current = seq
           setBusy(true)
           setError(null)
-          performDelete(rt, targetId, t, () => setTarget(null)).catch((reason) => {
+          performDelete(rt, targetId, t, () => {
+            if (mountedRef.current && requestSeqRef.current === seq) setTarget(null)
+          }).catch((reason) => {
             // Keep the dialog open so the user sees the failure and can retry.
+            if (!mountedRef.current || requestSeqRef.current !== seq) return
             setBusy(false)
             setError(reason && reason.message ? reason.message : String(reason))
           })
@@ -1691,7 +1722,7 @@ window.__ModuleLoader__.load({
         })
       }
 
-      scheduleStaleClientStateSweep()
+      ctx.effect(() => scheduleStaleClientStateSweep())
     }
 
     const inject = ['slots']

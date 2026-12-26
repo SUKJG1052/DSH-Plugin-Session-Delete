@@ -197,9 +197,21 @@ function readLogTextFromDir(dir) {
   for (const entry of listing.entries) {
     if (!entry.isFile() || !LOG_FILE_RE.test(entry.name)) continue
     sawLog = true
+    const filePath = path.join(dir, entry.name)
+    let stat
+    try {
+      stat = fs.statSync(filePath)
+    } catch {
+      complete = false
+      continue
+    }
+    if (stat.size > MAX_LOG_BYTES) {
+      complete = false
+      continue
+    }
     let buffer
     try {
-      buffer = fs.readFileSync(path.join(dir, entry.name))
+      buffer = fs.readFileSync(filePath)
     } catch {
       complete = false
       continue

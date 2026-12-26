@@ -182,7 +182,7 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
 
   if (attachments) {
     try {
-      const result = gcOrphanAttachments({ dryRun })
+      const result = await gcOrphanAttachments({ dryRun })
       report.candidates.attachments = result
       if (!dryRun) report.removed.attachments = result
       for (const failure of result.failures || []) {
