@@ -333,7 +333,7 @@ async function flushSessionIfLive(ctx, sessionId) {
  * Remove the session from the in-memory store so host lists stop returning it and
  * `session/disposed` fires (starting the persistence writer's asynchronous close).
  *
- * DSH (checked against 0.3.0-rc.2 through 0.4.0-alpha.1) exposes no public
+ * DSH (checked against 0.3.0-rc.2 through 0.4.0-rc.1) exposes no public
  * "release one live session" API to a third party: `sessions.store` and the
  * entry's `detach` capability live on the concrete SessionStore, while the
  * `enter()` closure is a local variable of the agent factory. This module
@@ -517,11 +517,140 @@ async function probePersistenceWriteLease(persistence, sessionId, timeoutMs) {
 }
 
 /**
+ * Inspect `ctx.sessionPersistence.capabilities()` without throwing.
+ *
+ * DSH 0.4.0-rc.1 added `capabilities(): { delete: boolean }` alongside
+ * `reserveDeletion()`. Older backends (0.3.x / 0.4.0-alpha.1) omit the method,
+ * which yields `supported: null` so callers fall back to the write-open probe.
+ *
+ * @returns `{ persistence, supported, error }` where `supported` is `true`,
+ *   `false`, or `null` (absent service, older contract, or unreadable error).
+ */
+function readPersistenceCapabilities(ctx) {
+  let persistence
+  try {
+    persistence = ctx.get('sessionPersistence')
+  } catch (error) {
+    return { persistence: null, supported: null, error: errorCode(error) }
+  }
+  if (!persistence) return { persistence: null, supported: null, error: null }
+  if (typeof persistence.capabilities !== 'function') {
+    return { persistence, supported: null, error: null }
+  }
+  let caps
+  try {
+    caps = persistence.capabilities()
+  } catch (error) {
+    return { persistence, supported: null, error: errorCode(error) }
+  }
+  if (caps && typeof caps === 'object' && typeof caps.delete === 'boolean') {
+    return { persistence, supported: caps.delete, error: null }
+  }
+  return { persistence, supported: null, error: 'capabilities-shape-invalid' }
+}
+
+/** Release every held deletion reservation best-effort without throwing. */
+async function releaseDeletionReservations(reservations) {
+  for (const entry of Array.isArray(reservations) ? reservations : []) {
+    const reservation = entry && entry.reservation ? entry.reservation : entry
+    if (!reservation || typeof reservation.release !== 'function') continue
+    try {
+      await reservation.release()
+    } catch {
+      /* reservation may already be released or deleted */
+    }
+  }
+}
+
+/**
+ * Acquire `SessionPersistence.reserveDeletion()` reservations across every
+ * spelling of `sessionId` under a single shared deadline.
+ *
+ * Retries on `SessionAlreadyOwnedError` until the deadline expires; rolls back
+ * any already-acquired reservation on failure, timeout, unsupported backend, or
+ * invalid reservation shape; closes late-resolving timed-out reservations so a
+ * lock is never leaked.
+ *
+ * @returns `{ lease, leaseEvidence, attempts, error, reservations }`.
+ */
+async function acquireDeletionReservations(persistence, sessionId, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  const reservations = []
+  let attempts = 0
+  for (const variant of sessionIdVariants(sessionId)) {
+    for (;;) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        await releaseDeletionReservations(reservations)
+        return { lease: 'unconfirmed', leaseEvidence: 'deletion-reservation', attempts, error: 'session-already-owned', reservations: [] }
+      }
+      attempts += 1
+      const reserving = Promise.resolve().then(() => persistence.reserveDeletion(variant))
+      const reserved = await settleWithin(reserving, remaining)
+      if (reserved.timedOut) {
+        // The race does not cancel reserveDeletion(): release any handle that
+        // resolves later so a timed-out attempt never leaks its write lock.
+        void reserving.then((lateRes) => {
+          try {
+            const closing = lateRes && typeof lateRes.release === 'function' ? lateRes.release() : undefined
+            if (closing && typeof closing.catch === 'function') closing.catch(() => {})
+          } catch {
+            /* late release failed */
+          }
+        }, () => {})
+        await releaseDeletionReservations(reservations)
+        return { lease: 'unconfirmed', leaseEvidence: 'deletion-reservation', attempts, error: 'reserve-deletion-timeout', reservations: [] }
+      }
+      if (!reserved.ok) {
+        const name = errorNameOf(reserved.error)
+        if (name === 'SessionAlreadyOwnedError') {
+          const left = deadline - Date.now()
+          if (left <= 0) {
+            await releaseDeletionReservations(reservations)
+            return { lease: 'unconfirmed', leaseEvidence: 'deletion-reservation', attempts, error: 'session-already-owned', reservations: [] }
+          }
+          await delay(Math.min(LEASE_PROBE_RETRY_MS, left))
+          continue
+        }
+        if (name === 'SessionPersistenceNotFoundError') {
+          break
+        }
+        if (reserved.error && reserved.error.code === 'SESSION_DELETE_UNSUPPORTED') {
+          await releaseDeletionReservations(reservations)
+          return { lease: 'unsupported', leaseEvidence: 'deletion-reservation', attempts, error: 'SESSION_DELETE_UNSUPPORTED', reservations: [] }
+        }
+        await releaseDeletionReservations(reservations)
+        return { lease: 'unknown', leaseEvidence: 'deletion-reservation', attempts, error: errorCode(reserved.error), reservations: [] }
+      }
+      const reservation = reserved.value
+      if (!reservation || typeof reservation !== 'object'
+        || typeof reservation.delete !== 'function'
+        || typeof reservation.release !== 'function') {
+        await releaseDeletionReservations([reservation, ...reservations])
+        return { lease: 'unknown', leaseEvidence: 'deletion-reservation', attempts, error: 'reservation-shape-invalid', reservations: [] }
+      }
+      reservations.push({ sessionId: variant, reservation })
+      break
+    }
+  }
+  return {
+    lease: reservations.length > 0 ? 'released' : 'not-applicable',
+    leaseEvidence: reservations.length > 0 ? 'deletion-reservation' : 'no-stored-artifact',
+    attempts,
+    error: null,
+    reservations,
+  }
+}
+
+/**
  * Verify the live-session release in two independent layers:
  *
  *   1. the public session registry no longer returns the target (store removal);
- *   2. for a session that was live, the public persistence service can open a
- *      write handle for it and close that handle again (lease evidence).
+ *   2. when `acquireReservation: true` and the backend exposes `reserveDeletion`
+ *      (DSH 0.4.0-rc.1+), take and hold the cross-process deletion reservation
+ *      for both live and cold sessions; otherwise, for a session that was live,
+ *      prove via `open(id, 'write')` and immediate close that the write lease
+ *      is free.
  *
  * Step 1 alone only proves the store lookup is empty — it does NOT prove the
  * asynchronously closing writer released its kernel lease. Step 2 is what the
@@ -534,6 +663,7 @@ async function verifySessionRelease(ctx, sessionId, detached, options = {}) {
     ? Number(options.releaseTimeoutMs)
     : DEFAULT_RELEASE_TIMEOUT_MS
   const live = options.live === true || detached
+  const wantReservation = options.acquireReservation === true
   const readPresent = () => {
     let sessions
     try {
@@ -559,15 +689,63 @@ async function verifySessionRelease(ctx, sessionId, detached, options = {}) {
   if (registry.present) {
     return { present: true, detached, lease: 'unconfirmed', leaseEvidence: 'session-still-in-store', attempts: 0, error: null }
   }
+
+  let persistence
+  if (wantReservation) {
+    try {
+      persistence = ctx.get('sessionPersistence')
+    } catch (error) {
+      return { present: false, detached, lease: 'unknown', leaseEvidence: 'persistence-unreadable', attempts: 0, error: errorCode(error), reservations: [] }
+    }
+    if (persistence && typeof persistence.reserveDeletion === 'function') {
+      if (typeof persistence.capabilities === 'function') {
+        let caps
+        try {
+          caps = persistence.capabilities()
+        } catch (error) {
+          return { present: false, detached, lease: 'unknown', leaseEvidence: 'persistence-capabilities', attempts: 0, error: errorCode(error), reservations: [] }
+        }
+        if (!caps || typeof caps !== 'object' || typeof caps.delete !== 'boolean') {
+          return { present: false, detached, lease: 'unknown', leaseEvidence: 'persistence-capabilities', attempts: 0, error: 'capabilities-shape-invalid', reservations: [] }
+        }
+        if (caps.delete === false) {
+          return { present: false, detached, lease: 'unsupported', leaseEvidence: 'persistence-capabilities', attempts: 0, error: 'SESSION_DELETE_UNSUPPORTED', reservations: [] }
+        }
+      }
+      const probe = await acquireDeletionReservations(persistence, sessionId, timeoutMs)
+      if (probe.lease === 'released' || probe.lease === 'not-applicable') {
+        registry = readPresent()
+        if (registry.error) {
+          await releaseDeletionReservations(probe.reservations)
+          return { present: null, detached, lease: 'unknown', leaseEvidence: 'store-unreadable', attempts: probe.attempts, error: registry.error, reservations: [] }
+        }
+        if (registry.present) {
+          await releaseDeletionReservations(probe.reservations)
+          return { present: true, detached, lease: 'unconfirmed', leaseEvidence: 'session-reappeared', attempts: probe.attempts, error: null, reservations: [] }
+        }
+      }
+      return {
+        present: false,
+        detached,
+        lease: probe.lease,
+        leaseEvidence: probe.leaseEvidence,
+        attempts: probe.attempts,
+        error: probe.error,
+        reservations: probe.reservations,
+      }
+    }
+  }
+
   if (!live) {
     return { present: false, detached, lease: 'not-applicable', leaseEvidence: 'session-not-live', attempts: 0, error: null }
   }
 
-  let persistence
-  try {
-    persistence = ctx.get('sessionPersistence')
-  } catch (error) {
-    return { present: false, detached, lease: 'unknown', leaseEvidence: 'persistence-unreadable', attempts: 0, error: errorCode(error) }
+  if (!wantReservation) {
+    try {
+      persistence = ctx.get('sessionPersistence')
+    } catch (error) {
+      return { present: false, detached, lease: 'unknown', leaseEvidence: 'persistence-unreadable', attempts: 0, error: errorCode(error) }
+    }
   }
   if (!persistence) {
     return { present: false, detached, lease: 'not-applicable', leaseEvidence: 'no-persistence-service', attempts: 0, error: null }
@@ -616,4 +794,7 @@ export { resolveLimits }
 export { stopLiveWork }
 export { flushSessionIfLive }
 export { detachLiveSession }
+export { readPersistenceCapabilities }
+export { acquireDeletionReservations }
+export { releaseDeletionReservations }
 export { verifySessionRelease }

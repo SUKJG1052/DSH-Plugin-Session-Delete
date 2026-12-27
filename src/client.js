@@ -803,15 +803,22 @@ window.__ModuleLoader__.load({
      *
      * Deleting a session on the host cannot reach the shell's localStorage, so the
      * client half removes it here:
-     *   dsh.conversation.session-<id>              composer draft (core UI)
-     *   dsh.conversation.<id>                      composer draft (raw UUID/id form)
-     *   dsh.sidebar-right.v1.session-<id>          right sidebar state
-     *   dsh.sidebar-right.v1.<id>                  right sidebar state (raw id form)
-     *   dsh.user-questions.drafts.v1.session-<id>  pending question drafts
-     *   dsh-sidebar:v1:session-<id>                bottom workbench layout
-     *   dsh.schedule.taskTabs.v1.<id>              schedule task tab bindings
-     *   dsh.genui.interaction                      JSON map keyed by "f:<id>:dom:…"
-     *   dsh.sessions.current                       persisted main selection
+     *   dsh.conversation.session-<id>                 composer draft (core UI)
+     *   dsh.conversation.<id>                         composer draft (raw UUID/id form)
+     *   dsh.composer-draft-attachments-unloaded.<id>  unload draft-attachment marker (0.4.0-rc.1)
+     *   dsh.sidebar-right.v1.session-<id>             right sidebar state
+     *   dsh.sidebar-right.v1.<id>                     right sidebar state (raw id form)
+     *   dsh.user-questions.drafts.v1.session-<id>     pending question drafts
+     *   dsh-sidebar:v1:session-<id>                   bottom workbench layout
+     *   dsh.schedule.task-tab.v1.<id>                 schedule task tab bindings (0.4.0-rc.1)
+     *   dsh.schedule.taskTabs.v1.<id>                 legacy schedule task tab bindings
+     *   dsh.terminal.binding.v1.<id>                  terminal session binding (0.4.0-rc.1)
+     *   dsh.genui.interaction                         JSON map keyed by "f:<id>:dom:…"
+     *   dsh.sessions.current                          persisted main selection
+     *
+     * Global preferences sharing a session-key prefix (such as
+     * `dsh.conversation.contentWidth`, added in 0.4.x) are excluded via
+     * `NON_SESSION_KEYS` so targeted clears and stale sweeps never touch them.
      *
      * Both `clearClientSessionState` (targeted single-session delete) and
      * `sweepStaleClientState` (startup orphan sweep) support ALL session id shapes
@@ -822,8 +829,11 @@ window.__ModuleLoader__.load({
     const GENUI_KEY = 'dsh.genui.interaction'
     const CURRENT_SESSION_KEY = 'dsh.sessions.current'
 
+    /** Global preference keys that share a session-key prefix and must never be swept. */
+    const NON_SESSION_KEYS = new Set(['dsh.conversation.contentwidth'])
+
     /** Known per-session key prefixes; the captured remainder is the raw or `session-` id. */
-    const KNOWN_SESSION_KEY_RE = /^(?:dsh\.conversation|dsh\.sidebar-right\.v1|dsh\.user-questions\.drafts\.v1|dsh\.schedule\.taskTabs\.v1|dsh-sidebar:v1)[.:](.+)$/i
+    const KNOWN_SESSION_KEY_RE = /^(?:dsh\.conversation|dsh\.composer-draft-attachments-unloaded|dsh\.sidebar-right\.v1|dsh\.user-questions\.drafts\.v1|dsh\.schedule\.task-tab\.v1|dsh\.schedule\.taskTabs\.v1|dsh\.terminal\.binding\.v1|dsh-sidebar:v1)[.:](.+)$/i
     /** Generic `session-<uuid>` fallback for unknown third-party plugins. */
     const GENERIC_UUID_KEY_RE = /^(?:.*[.:])?session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
     /** Extract a session id token from genui keys (`f:session-<id>:dom:…` or `f:<id>:dom:…`). */
@@ -883,6 +893,7 @@ window.__ModuleLoader__.load({
         key: (key) => {
           if (typeof key !== 'string') return false
           const lower = key.toLowerCase()
+          if (NON_SESSION_KEYS.has(lower)) return false
           if (suffix && lower.endsWith(suffix)) {
             const prefixEnd = lower.length - suffix.length
             if (prefixEnd === 0 || lower[prefixEnd - 1] === '.' || lower[prefixEnd - 1] === ':') return true
@@ -920,6 +931,7 @@ window.__ModuleLoader__.load({
     }
 
     function extractKeySessionId(key) {
+      if (typeof key !== 'string' || NON_SESSION_KEYS.has(key.toLowerCase())) return null
       const known = KNOWN_SESSION_KEY_RE.exec(key)
       if (known) return known[1]
       const generic = GENERIC_UUID_KEY_RE.exec(key)

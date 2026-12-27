@@ -3,13 +3,21 @@
  * The stage order is the safety contract; low-level modules own the details.
  */
 import { setImmediate as tickImmediate } from 'node:timers/promises'
-import { DeleteError, normalizeSessionId, sessionIdVariants } from './core.js'
+import { DeleteError, errorCode, normalizeSessionId, sessionIdVariants } from './core.js'
 import { findSessionDirsDetailed, removeEmptyProjectDirs, removeSessionDirs } from './logs.js'
 import { gcSessionAttachments, sessionAttachmentHashes } from './attachments.js'
 import { removeSpillDirs } from './spill.js'
 import { cleanupWorkspaceAccounting, projectionRowExists, removeProjectionRows } from './storage.js'
 import { cleanupSchedules, cleanupSubagents, emptyCascadeReport } from './cascade.js'
-import { detachLiveSession, flushSessionIfLive, resolveLimits, stopLiveWork, verifySessionRelease } from './live-session.js'
+import {
+  detachLiveSession,
+  flushSessionIfLive,
+  readPersistenceCapabilities,
+  releaseDeletionReservations,
+  resolveLimits,
+  stopLiveWork,
+  verifySessionRelease,
+} from './live-session.js'
 
 /**
  * The delete chain for one session.
@@ -252,6 +260,26 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
   }
   if (probe.exists === false) throw new DeleteError(`session not found: ${sessionId}`, 404, 'not-found')
 
+  // Check persistence deletion capability before stopping live work or running
+  // the cascade: SQLite persistence in DSH 0.4.0-rc.1 reports `delete: false`.
+  const persistenceCaps = readPersistenceCapabilities(ctx)
+  if (persistenceCaps.error) {
+    throw new DeleteError(
+      `cannot verify session persistence capabilities for ${sessionId}: ${persistenceCaps.error}`,
+      500,
+      'persistence-capabilities-unknown',
+      { stage: 'probe', error: persistenceCaps.error },
+    )
+  }
+  if (persistenceCaps.supported === false) {
+    throw new DeleteError(
+      `session ${sessionId} cannot be deleted: the active session persistence backend does not support deletion`,
+      409,
+      'persistence-delete-unsupported',
+      { stage: 'probe' },
+    )
+  }
+
   // (b) Stop live work. A timeout here means "not stopped", so stop before any
   // deletion: the user can retry, and nothing has been lost meanwhile.
   const live = await stopLiveWork(ctx, sessionId, limits)
@@ -307,68 +335,148 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
   const detached = detachLiveSession(ctx, sessionId, cascade)
   if (detached || live.agent.matched) await tickImmediate()
   const wasLive = probe.live === true || detached || live.agent.matched
-  const session = await verifySessionRelease(ctx, sessionId, detached, {
+  const releaseOutcome = await verifySessionRelease(ctx, sessionId, detached, {
     live: wasLive,
     releaseTimeoutMs: limits.releaseTimeoutMs,
+    acquireReservation: true,
   })
-  // 'not-applicable' means there is no persistence service / no stored artifact
-  // / the session was never live; 'released' means a public write-open probe
-  // acquired and released the lease. 'unconfirmed' and 'unknown' must abort
-  // before the log is touched, because a writer may still recreate it.
-  if (session.lease !== 'released' && session.lease !== 'not-applicable') {
-    throw new DeleteError(
-      `session ${sessionId}: live-session release was not confirmed (lease ${session.lease}, evidence ${session.leaseEvidence}); its log was not deleted`,
-      409,
-      'session-release-unconfirmed',
-      { stage: 'release', session, agent: live.agent, cascade },
-    )
+  const reservations = Array.isArray(releaseOutcome.reservations) ? releaseOutcome.reservations : []
+  const session = {
+    present: releaseOutcome.present,
+    detached: releaseOutcome.detached,
+    lease: releaseOutcome.lease,
+    leaseEvidence: releaseOutcome.leaseEvidence,
+    attempts: releaseOutcome.attempts,
+    error: releaseOutcome.error,
   }
-
-  // (e) Attachment references, read while the log still exists. `null` means
-  // "unknown", which skips the GC instead of guessing.
   let attachmentHashes = null
-  try {
-    attachmentHashes = sessionAttachmentHashes(sessionId)
-  } catch {
-    attachmentHashes = null
-  }
+  let removal = { attempted: 0, removed: 0, failed: [], complete: true }
+  let projectionRemoval = { removed: false, status: 'absent', failures: [] }
+  let projRemoved = false
+  let persistenceDeleted = false
+  const persistenceFailures = []
+  let verification = { found: [], complete: true, failed: [] }
 
-  // (f) Remove the log directory, then the projection-cache row, then the log
-  // again: a mid-flight dispose may recreate the directory.
-  let removal = removeSessionDirs(sessionId)
-  const projectionRemoval = await removeProjectionRows(ctx, sessionId)
-  const projRemoved = projectionRemoval.removed
-  for (const failure of projectionRemoval.failures) {
-    failures.push({ stage: 'projcache', id: failure.id || sessionId, error: failure.error })
-  }
-  let verification = findSessionDirsDetailed(sessionId)
-  for (let round = 1; round <= LOG_VERIFY_ROUNDS; round += 1) {
-    if (verification.complete && verification.found.length === 0) break
-    await tickImmediate()
-    const retry = removeSessionDirs(sessionId)
-    removal = {
-      attempted: removal.attempted + retry.attempted,
-      removed: removal.removed + retry.removed,
-      failed: [...removal.failed, ...retry.failed],
-      complete: removal.complete && retry.complete,
+  try {
+    // 'not-applicable' means there is no persistence service / no stored artifact
+    // / the session was never live; 'released' means either a deletion reservation
+    // (0.4.0-rc.1+) or a public write-open probe (0.3.x / 0.4.0-alpha.1) proved
+    // write ownership is free. 'unsupported', 'unconfirmed' and 'unknown' must
+    // abort before the log is touched, because a writer may still recreate it.
+    if (session.lease === 'unsupported') {
+      throw new DeleteError(
+        `session ${sessionId} cannot be deleted: the active session persistence backend does not support deletion`,
+        409,
+        'persistence-delete-unsupported',
+        { stage: 'release', session, agent: live.agent, cascade },
+      )
     }
-    verification = findSessionDirsDetailed(sessionId)
+    if (session.lease !== 'released' && session.lease !== 'not-applicable') {
+      throw new DeleteError(
+        `session ${sessionId}: live-session release was not confirmed (lease ${session.lease}, evidence ${session.leaseEvidence}); its log was not deleted`,
+        409,
+        'session-release-unconfirmed',
+        { stage: 'release', session, agent: live.agent, cascade },
+      )
+    }
+
+    // (e) Attachment references, read while the log still exists (and while any
+    // deletion reservation holds the write lock). `null` means "unknown", which
+    // skips the GC instead of guessing.
+    try {
+      attachmentHashes = sessionAttachmentHashes(sessionId)
+    } catch {
+      attachmentHashes = null
+    }
+
+    // (f) Remove through SessionDeletionReservation when available so the JSONL
+    // backend atomically renames the log, clears its caches, emits
+    // `session-persistence/flush` (updating session search indexes), and drops
+    // the residue. Fall back to direct directory removal on older backends or
+    // for any untracked directories. Then drop the projection-cache row and
+    // verify the log is gone.
+    let hadStoredArtifact = probe.dirs.found.length > 0
+    if (!hadStoredArtifact && reservations.length > 0
+      && persistenceCaps.persistence && typeof persistenceCaps.persistence.stat === 'function') {
+      for (const entry of reservations) {
+        try {
+          const snapshot = await persistenceCaps.persistence.stat(entry.sessionId)
+          if (snapshot !== undefined && snapshot !== null) {
+            hadStoredArtifact = true
+            break
+          }
+        } catch {
+          /* fall through to deletion and post-delete verification */
+        }
+      }
+    }
+    for (const entry of reservations) {
+      try {
+        await entry.reservation.delete()
+        if (hadStoredArtifact) persistenceDeleted = true
+      } catch (error) {
+        persistenceFailures.push({ path: entry.sessionId, error: errorCode(error) })
+      }
+    }
+
+    // If a backend deletion reservation failed, do not bypass it with raw
+    // directory or projection-cache removal: let step (g) fail cleanly while
+    // `finally` releases the held reservations.
+    if (persistenceFailures.length === 0) {
+      removal = removeSessionDirs(sessionId)
+      projectionRemoval = await removeProjectionRows(ctx, sessionId)
+      projRemoved = projectionRemoval.removed
+      for (const failure of projectionRemoval.failures) {
+        failures.push({ stage: 'projcache', id: failure.id || sessionId, error: failure.error })
+      }
+      verification = findSessionDirsDetailed(sessionId)
+      for (let round = 1; round <= LOG_VERIFY_ROUNDS; round += 1) {
+        if (verification.complete && verification.found.length === 0) break
+        await tickImmediate()
+        const retry = removeSessionDirs(sessionId)
+        removal = {
+          attempted: removal.attempted + retry.attempted,
+          removed: removal.removed + retry.removed,
+          failed: [...removal.failed, ...retry.failed],
+          complete: removal.complete && retry.complete,
+        }
+        verification = findSessionDirsDetailed(sessionId)
+      }
+
+      if (reservations.length > 0
+        && persistenceCaps.persistence && typeof persistenceCaps.persistence.stat === 'function') {
+        for (const entry of reservations) {
+          try {
+            const snapshot = await persistenceCaps.persistence.stat(entry.sessionId)
+            if (snapshot !== undefined && snapshot !== null) {
+              persistenceFailures.push({ path: entry.sessionId, error: 'persistence-artifact-still-present' })
+            }
+          } catch (error) {
+            persistenceFailures.push({ path: entry.sessionId, error: errorCode(error) })
+          }
+        }
+      }
+    } else {
+      verification = findSessionDirsDetailed(sessionId)
+    }
+  } finally {
+    await releaseDeletionReservations(reservations)
   }
 
   // (g) Verify BEFORE touching the grouping authority.
-  const logVerified = verification.complete && verification.found.length === 0
+  const logVerified = verification.complete && verification.found.length === 0 && persistenceFailures.length === 0
   if (!logVerified) {
     throw new DeleteError(
       verification.complete
-        ? `session files could not be fully removed: ${verification.found.join(', ')}`
+        ? `session files could not be fully removed: ${[...verification.found, ...persistenceFailures.map((entry) => entry.path)].join(', ')}`
         : 'the session log directory could not be verified as removed',
       500,
       verification.complete ? 'log-removal-failed' : 'log-verify-failed',
       {
         stage: 'log',
         remaining: verification.found,
-        failed: [...removal.failed, ...verification.failed],
-        logRemoved: removal.removed > 0,
+        failed: [...removal.failed, ...verification.failed, ...persistenceFailures],
+        logRemoved: removal.removed > 0 || persistenceDeleted,
         projRemoved,
         projStatus: projectionRemoval.status,
         projFailures: projectionRemoval.failures,
@@ -382,7 +490,7 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
   // (h) Workspace accounting, only now that the log is really gone.
   const workspaceRemoved = await cleanupWorkspaceAccounting(ctx, sessionId)
 
-  const dirRemoved = removal.removed > 0
+  const dirRemoved = removal.removed > 0 || persistenceDeleted
   const deletedSomething = dirRemoved
     || projRemoved
     || projectionRemoval.failures.length > 0

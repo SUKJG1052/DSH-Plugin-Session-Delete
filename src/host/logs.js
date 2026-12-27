@@ -36,6 +36,18 @@ const LOG_FILE_RE = /\.jsonl(\.zstd)?$/
 const ABSENT_CODES = new Set(['ENOENT', 'ENOTDIR'])
 
 /**
+ * Infix of a renamed JSONL session directory awaiting asynchronous removal
+ * (`@deepseek-ai/dsh-session-persistence-jsonl/src/deletion.ts`). No encoded
+ * session id contains this infix because `encodeSegment` only emits `~` before
+ * four uppercase hexadecimal digits.
+ */
+const DELETION_RESIDUE_INFIX = '~deleting-'
+
+function isDeletionResidue(name) {
+  return typeof name === 'string' && name.includes(DELETION_RESIDUE_INFIX)
+}
+
+/**
  * Scan every persisted session directory, reporting completeness.
  *
  * @returns `{ dirs, complete, failed, rootMissing }` — `failed` lists the
@@ -65,7 +77,8 @@ function sessionLogScan() {
       continue
     }
     for (const session of projectRead.entries) {
-      if (session.isDirectory()) scan.dirs.push({ name: session.name, dir: path.join(projectDir, session.name) })
+      if (!session.isDirectory() || isDeletionResidue(session.name)) continue
+      scan.dirs.push({ name: session.name, dir: path.join(projectDir, session.name) })
     }
   }
   return scan
@@ -275,6 +288,8 @@ function removeEmptyProjectDirs() {
   return removed
 }
 
+export { DELETION_RESIDUE_INFIX }
+export { isDeletionResidue }
 export { sessionLogScan }
 export { findSessionDirsDetailed }
 export { removeSessionDirs }

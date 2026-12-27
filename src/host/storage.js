@@ -231,6 +231,17 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
     if (variants.some((variant) => pinnedBefore.includes(variant) && !pinnedAfter.includes(variant))) removed = true
     if (variants.some((variant) => archivedBefore.includes(variant) && !archivedAfter.includes(variant))) removed = true
     if (membershipCountBefore > countWorkspaceMemberships(workspaceList(registry), variants)) removed = true
+
+    // DSH 0.4.0-rc.1 WorkspaceRegistry keeps an in-memory `headers` index that
+    // `detachSession()` does not clear; evict deleted ids after detach so
+    // `sessionKnown()` stops treating them as present until restart.
+    try {
+      if (registry.headers instanceof Map) {
+        for (const variant of variants) registry.headers.delete(variant)
+      }
+    } catch {
+      /* private index is optional and best-effort */
+    }
   }
 
   // 3. Raw fallback for profiles without the registry service (or when nothing
