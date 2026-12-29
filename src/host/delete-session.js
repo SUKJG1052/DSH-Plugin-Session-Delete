@@ -3,7 +3,7 @@
  * The stage order is the safety contract; low-level modules own the details.
  */
 import { setImmediate as tickImmediate } from 'node:timers/promises'
-import { DeleteError, errorCode, normalizeSessionId, sessionIdVariants } from './core.js'
+import { DeleteError, canonicalSessionKey, errorCode, normalizeSessionId, sessionIdVariants, settleWithin } from './core.js'
 import { findSessionDirsDetailed, removeEmptyProjectDirs, removeSessionDirs } from './logs.js'
 import { gcSessionAttachments, sessionAttachmentHashes } from './attachments.js'
 import { removeSpillDirs } from './spill.js'
@@ -82,14 +82,13 @@ const LOG_VERIFY_ROUNDS = 3
  */
 const inFlight = new Map()
 
-const deletionKey = (sessionId) => (
-  sessionId.startsWith('session-') && sessionId.length > 'session-'.length
-    ? sessionId.slice('session-'.length)
-    : sessionId
-)
+function isDeletionInFlight(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return false
+  return inFlight.has(canonicalSessionKey(sessionId))
+}
 
 function claimDeletion(sessionId) {
-  const key = deletionKey(sessionId)
+  const key = canonicalSessionKey(sessionId)
   if (inFlight.has(key)) {
     throw new DeleteError(`a deletion of session ${sessionId} is already running`, 409, 'delete-in-progress')
   }
@@ -97,7 +96,7 @@ function claimDeletion(sessionId) {
 }
 
 function releaseDeletion(sessionId) {
-  inFlight.delete(deletionKey(sessionId))
+  inFlight.delete(canonicalSessionKey(sessionId))
 }
 
 /**
@@ -200,12 +199,13 @@ function duplicateResult(sessionId) {
  *   A thrown error never means "fully deleted": `details` says what happened.
  */
 async function deleteSessionCore(ctx, rawId, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {}
   const sessionId = normalizeSessionId(rawId)
   if (sessionId === null) {
     throw new DeleteError(`invalid session id: ${String(rawId).slice(0, 80)}`, 400, 'invalid-id')
   }
-  const key = deletionKey(sessionId)
-  const visited = options.visited instanceof Set ? options.visited : new Set()
+  const key = canonicalSessionKey(sessionId)
+  const visited = opts.visited instanceof Set ? opts.visited : new Set()
   if (visited.has(sessionId) || visited.has(key) || visited.has(`session-${key}`)) {
     return duplicateResult(sessionId)
   }
@@ -215,8 +215,8 @@ async function deleteSessionCore(ctx, rawId, options = {}) {
   try {
     return await runDeletion(ctx, sessionId, {
       visited,
-      cascade: options.cascade !== false,
-      limits: resolveLimits(options),
+      cascade: opts.cascade !== false,
+      limits: resolveLimits(opts),
     })
   } finally {
     releaseDeletion(sessionId)
@@ -327,11 +327,11 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
   for (const entry of cascade.schedules.skipped) {
     skipped.push({ stage: 'schedule', id: entry.id, reason: entry.reason })
   }
-  if (!cascade.subagents.available) warnings.push('subagent-service-unavailable')
+  if (cascadeEnabled && !cascade.subagents.available) warnings.push('subagent-service-unavailable')
   if (!cascade.schedules.available) warnings.push('schedule-service-unavailable')
 
   // (d) Flush, detach, and verify the live session (and its write handle) is gone.
-  const flushed = await flushSessionIfLive(ctx, sessionId)
+  const flushed = await flushSessionIfLive(ctx, sessionId, limits.disposeTimeoutMs)
   const detached = detachLiveSession(ctx, sessionId, cascade)
   if (detached || live.agent.matched) await tickImmediate()
   const wasLive = probe.live === true || detached || live.agent.matched
@@ -399,23 +399,21 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
     if (!hadStoredArtifact && reservations.length > 0
       && persistenceCaps.persistence && typeof persistenceCaps.persistence.stat === 'function') {
       for (const entry of reservations) {
-        try {
-          const snapshot = await persistenceCaps.persistence.stat(entry.sessionId)
-          if (snapshot !== undefined && snapshot !== null) {
-            hadStoredArtifact = true
-            break
-          }
-        } catch {
-          /* fall through to deletion and post-delete verification */
+        const snapshotRes = await settleWithin(() => persistenceCaps.persistence.stat(entry.sessionId), limits.releaseTimeoutMs)
+        if (snapshotRes.ok && snapshotRes.value !== undefined && snapshotRes.value !== null) {
+          hadStoredArtifact = true
+          break
         }
       }
     }
     for (const entry of reservations) {
-      try {
-        await entry.reservation.delete()
+      const deletedRes = await settleWithin(() => entry.reservation.delete(), limits.releaseTimeoutMs)
+      if (deletedRes.ok) {
         if (hadStoredArtifact) persistenceDeleted = true
-      } catch (error) {
-        persistenceFailures.push({ path: entry.sessionId, error: errorCode(error) })
+      } else if (deletedRes.timedOut) {
+        persistenceFailures.push({ path: entry.sessionId, error: 'reservation-delete-timeout' })
+      } else {
+        persistenceFailures.push({ path: entry.sessionId, error: errorCode(deletedRes.error) })
       }
     }
 
@@ -446,13 +444,14 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
       if (reservations.length > 0
         && persistenceCaps.persistence && typeof persistenceCaps.persistence.stat === 'function') {
         for (const entry of reservations) {
-          try {
-            const snapshot = await persistenceCaps.persistence.stat(entry.sessionId)
-            if (snapshot !== undefined && snapshot !== null) {
-              persistenceFailures.push({ path: entry.sessionId, error: 'persistence-artifact-still-present' })
-            }
-          } catch (error) {
-            persistenceFailures.push({ path: entry.sessionId, error: errorCode(error) })
+          const snapshotRes = await settleWithin(() => persistenceCaps.persistence.stat(entry.sessionId), limits.releaseTimeoutMs)
+          if (!snapshotRes.ok) {
+            persistenceFailures.push({
+              path: entry.sessionId,
+              error: snapshotRes.timedOut ? 'persistence-stat-timeout' : errorCode(snapshotRes.error),
+            })
+          } else if (snapshotRes.value !== undefined && snapshotRes.value !== null) {
+            persistenceFailures.push({ path: entry.sessionId, error: 'persistence-artifact-still-present' })
           }
         }
       }
@@ -460,7 +459,7 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
       verification = findSessionDirsDetailed(sessionId)
     }
   } finally {
-    await releaseDeletionReservations(reservations)
+    await releaseDeletionReservations(reservations, limits.disposeTimeoutMs)
   }
 
   // (g) Verify BEFORE touching the grouping authority.
@@ -545,3 +544,4 @@ async function runDeletion(ctx, sessionId, { visited, cascade: cascadeEnabled, l
 }
 
 export { deleteSessionCore }
+export { isDeletionInFlight }

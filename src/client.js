@@ -310,6 +310,21 @@ window.__ModuleLoader__.load({
       'menu.delete': '删除会话',
       'toast.deleted': '会话已永久删除',
       'toast.partial': '会话已删除，但部分子项未能清理（详情见删除结果）',
+      'error.agentIdleTimeout': '等待会话停止超时，未删除任何内容，请稍后重试。',
+      'error.agentIdleError': '无法确认会话已停止，未删除任何内容，请稍后重试。',
+      'error.agentIdleUnavailable': '当前会话不支持停止确认，未删除任何内容。',
+      'error.agentScopeTimeout': '释放会话运行时超时，未删除任何内容，请稍后重试。',
+      'error.agentScopeError': '释放会话运行时失败，未删除任何内容，请稍后重试。',
+      'error.deleteInProgress': '该会话正在删除中，请勿重复操作。',
+      'error.persistenceUnsupported': '当前会话存储后端不支持删除会话。',
+      'error.persistenceUnknown': '无法读取会话存储后端能力，已中止删除。',
+      'error.releaseUnconfirmed': '未能确认会话写入锁已释放，未删除日志，请稍后重试。',
+      'error.detachUnsupported': '无法从运行中的会话列表安全分离该会话，目标日志未被删除。',
+      'error.scanIncomplete': '会话目录扫描不完整，已中止删除以避免误删。',
+      'error.logRemovalFailed': '会话日志文件未能完全删除，请检查文件占用或权限后重试。',
+      'error.notFound': '未找到该会话（可能已被删除）。',
+      'error.requestTimeout': '请求超时，请检查 DSH 是否繁忙后重试。',
+      'error.invalidId': '会话 ID 格式无效，无法删除。',
     }
 
     const en = {
@@ -335,6 +350,21 @@ window.__ModuleLoader__.load({
       'menu.delete': 'Delete session',
       'toast.deleted': 'Session permanently deleted',
       'toast.partial': 'Session deleted, but some items could not be cleaned up (see the delete report)',
+      'error.agentIdleTimeout': 'Timed out waiting for the session to stop. Nothing was deleted — please try again.',
+      'error.agentIdleError': 'Could not confirm the session stopped. Nothing was deleted — please try again.',
+      'error.agentIdleUnavailable': 'This session does not expose stop confirmation. Nothing was deleted.',
+      'error.agentScopeTimeout': 'Timed out releasing the session runtime. Nothing was deleted — please try again.',
+      'error.agentScopeError': 'Failed to release the session runtime. Nothing was deleted — please try again.',
+      'error.deleteInProgress': 'A deletion for this session is already running.',
+      'error.persistenceUnsupported': 'The active session persistence backend does not support deletion.',
+      'error.persistenceUnknown': 'Could not verify session persistence capabilities. Deletion was aborted.',
+      'error.releaseUnconfirmed': 'Could not confirm the session write lease was released. Its log was not deleted — please try again.',
+      'error.detachUnsupported': 'Could not safely detach this live session. The target log was not deleted.',
+      'error.scanIncomplete': 'The session directory scan was incomplete. Deletion was aborted to prevent data loss.',
+      'error.logRemovalFailed': 'Session log files could not be fully removed. Check file locks or permissions and retry.',
+      'error.notFound': 'Session not found (it may already have been deleted).',
+      'error.requestTimeout': 'The request timed out. Check if DSH is busy and retry.',
+      'error.invalidId': 'Invalid session ID.',
     }
 
     function fallbackLang() {
@@ -423,7 +453,15 @@ window.__ModuleLoader__.load({
       for (const name of ['sessions', 'uiWorkspace', 'workspaces']) {
         services[name] = serviceValue(ctx, name)
         if (!services[name]) {
-          ctx.inject([name], (scope) => { services[name] = serviceValue(scope, name) })
+          ctx.inject([name], (scope) => {
+            const next = serviceValue(scope, name)
+            services[name] = next
+            if (scope && typeof scope.effect === 'function') {
+              scope.effect(() => () => {
+                if (services[name] === next) services[name] = null
+              })
+            }
+          })
         }
       }
 
@@ -517,6 +555,8 @@ window.__ModuleLoader__.load({
         }
       }
 
+      let iconRegistered = false
+
       return {
         services,
         setLocale,
@@ -524,13 +564,18 @@ window.__ModuleLoader__.load({
         subscribeLocale,
         dispose,
         locale: () => locale,
+        markIconRegistered: () => {
+          if (iconRegistered) return false
+          iconRegistered = true
+          return true
+        },
       }
     }
 
     /** Re-render on runtime locale changes (late service arrival, language switch). */
     function useLocaleRevision(rt) {
       const [, setRevision] = useState(0)
-      useEffect(() => rt.subscribeLocale(() => setRevision((value) => value + 1)), [])
+      useEffect(() => rt.subscribeLocale(() => setRevision((value) => value + 1)), [rt])
     }
 
     function normalizeTitle(title) {
@@ -542,7 +587,8 @@ window.__ModuleLoader__.load({
       return normalizeTitle(title).replace(/\s*\(\d+\)\s*$/, '')
     }
 
-    const UNSAFE_ID_CHARS = /[\\/:*?"<>|\u0000-\u001f]/
+    const UNSAFE_ID_CHARS = /[\\/:*?"<>|\u0000-\u001f\u007f]/
+    const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
 
     /**
      * The id the host would accept as ONE path segment (same rules as the host).
@@ -555,7 +601,28 @@ window.__ModuleLoader__.load({
       if (id === '.' || id === '..') return null
       if (UNSAFE_ID_CHARS.test(id)) return null
       if (id.endsWith('.') || id.endsWith(' ')) return null
+      if (WINDOWS_RESERVED_NAME_RE.test(id)) return null
       return id
+    }
+
+    /**
+     * Look up a session summary across exact, bare, and `session-` prefixed
+     * spellings without throwing on malformed stores.
+     */
+    function lookupSummaryById(byId, sessionId) {
+      if (!byId || typeof byId !== 'object' || !sessionId) return undefined
+      try {
+        if (byId[sessionId] !== undefined) return byId[sessionId]
+        const raw = String(sessionId)
+        const bare = bareSessionId(raw)
+        if (!bare) return undefined
+        if (bare !== raw && byId[bare] !== undefined) return byId[bare]
+        const prefixed = `session-${bare}`
+        if (prefixed !== raw && byId[prefixed] !== undefined) return byId[prefixed]
+      } catch {
+        /* ignore getter errors */
+      }
+      return undefined
     }
 
     function summaryRunning(summary) {
@@ -658,7 +725,7 @@ window.__ModuleLoader__.load({
       if (!sessionId) return false
       try {
         const byId = snapshot && snapshot.byId ? snapshot.byId : null
-        const summary = byId ? byId[sessionId] : null
+        const summary = lookupSummaryById(byId, sessionId)
         const retained = summary && summary.retainedBy ? summary.retainedBy : null
         if (retained && typeof retained.mainView === 'number') {
           // A present count is decisive even when it is zero: the store knows the
@@ -760,7 +827,7 @@ window.__ModuleLoader__.load({
       const byId = snapshot && snapshot.byId ? snapshot.byId : {}
 
       if (rawId) {
-        const summary = byId[rawId]
+        const summary = lookupSummaryById(byId, rawId)
         return {
           status: 'resolved',
           // The entry point had the live session in hand: the id is authoritative,
@@ -914,6 +981,7 @@ window.__ModuleLoader__.load({
           if (!token) return forms.has(text.trim().toLowerCase())
           return token.test(text)
         },
+        hasForm: (value) => Boolean(value && forms.has(String(value).toLowerCase())),
       }
     }
 
@@ -976,8 +1044,8 @@ window.__ModuleLoader__.load({
           try {
             const parsed = JSON.parse(current)
             if (parsed && typeof parsed === 'object') {
-              matchesCurrent = idForms(rawSessionId).has(String(parsed.sessionId || '').toLowerCase())
-                || Boolean(parsed.subagentAddress && idForms(rawSessionId).has(String(parsed.subagentAddress.childSessionId || '').toLowerCase()))
+              matchesCurrent = match.hasForm(parsed.sessionId)
+                || Boolean(parsed.subagentAddress && match.hasForm(parsed.subagentAddress.childSessionId))
             } else {
               matchesCurrent = match.selectionValue(current)
             }
@@ -1067,6 +1135,39 @@ window.__ModuleLoader__.load({
       return removed
     }
 
+    const FETCH_LIST_TIMEOUT_MS = 15000
+    const FETCH_DELETE_TIMEOUT_MS = 90000
+
+    /**
+     * Fetch wrapper with an AbortController timeout (when available in the host
+     * environment). Always clears the timeout timer in `finally`.
+     */
+    async function fetchWithTimeout(url, init, timeoutMs) {
+      const canAbort = typeof AbortController === 'function' && typeof setTimeout === 'function'
+      const controller = canAbort ? new AbortController() : null
+      let timer = null
+      let timedOut = false
+      const requestInit = controller ? { ...(init || {}), signal: controller.signal } : init
+      if (controller && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedOut = true
+          try { controller.abort() } catch { /* ignore */ }
+        }, timeoutMs)
+      }
+      try {
+        return await fetch(url, requestInit)
+      } catch (error) {
+        if (timedOut) {
+          const timeoutError = new Error('request timed out')
+          timeoutError.code = 'request-timeout'
+          throw timeoutError
+        }
+        throw error
+      } finally {
+        if (timer !== null && typeof clearTimeout === 'function') clearTimeout(timer)
+      }
+    }
+
     /**
      * One delayed sweep per page load (never blocks the UI). A failed host call
      * leaves client state untouched — deletion of drafts is only based on an
@@ -1074,20 +1175,30 @@ window.__ModuleLoader__.load({
      */
     function scheduleStaleClientStateSweep() {
       if (typeof setTimeout !== 'function') return () => {}
+      let cancelled = false
+      let controller = null
       const timer = setTimeout(() => {
+        if (cancelled) return
         try {
-          Promise.resolve(fetch(API_LIST))
+          controller = typeof AbortController === 'function' ? new AbortController() : null
+          const req = controller ? fetch(API_LIST, { signal: controller.signal }) : fetch(API_LIST)
+          Promise.resolve(req)
             .then((response) => (response && response.ok ? response.json() : null))
             .then((data) => {
+              if (cancelled) return
               if (data && data.ok && Array.isArray(data.sessions)) sweepStaleClientState(data.sessions)
             })
-            .catch(() => { /* host unavailable: keep client state */ })
+            .catch(() => { /* host unavailable or aborted: keep client state */ })
         } catch {
           /* fetch unavailable */
         }
       }, 4000)
       return () => {
+        cancelled = true
         if (typeof clearTimeout === 'function') clearTimeout(timer)
+        if (controller) {
+          try { controller.abort() } catch { /* already settled */ }
+        }
       }
     }
 
@@ -1123,7 +1234,34 @@ window.__ModuleLoader__.load({
       textOverflow: 'ellipsis',
     }
 
+    const targetCardStyle = {
+      padding: '10px 12px',
+      margin: '0 0 12px',
+      borderRadius: 'var(--dsw-radius-sm, 8px)',
+      background: 'var(--dsw-alias-bg-layer-3, rgba(128, 128, 128, 0.08))',
+      border: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18))',
+      color: 'var(--dsw-alias-label-primary, inherit)',
+      fontSize: 13,
+      lineHeight: '20px',
+      fontWeight: 500,
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+    }
+
+    const sessionIdPillStyle = {
+      color: 'var(--dsw-alias-label-secondary, #8a8a8e)',
+      fontSize: 12,
+      lineHeight: '18px',
+      margin: '0 0 10px',
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+      wordBreak: 'break-all',
+    }
+
     const warnStyle = {
+      padding: '8px 10px',
+      borderRadius: 'var(--dsw-radius-sm, 8px)',
+      background: 'rgba(245, 165, 36, 0.12)',
+      border: '1px solid rgba(245, 165, 36, 0.35)',
       color: 'var(--dsw-alias-state-warn-primary, #f5a524)',
       fontSize: 13,
       lineHeight: '20px',
@@ -1131,10 +1269,23 @@ window.__ModuleLoader__.load({
     }
 
     const errStyle = {
+      padding: '8px 10px',
+      borderRadius: 'var(--dsw-radius-sm, 8px)',
+      background: 'rgba(229, 72, 77, 0.10)',
+      border: '1px solid rgba(229, 72, 77, 0.35)',
       color: 'var(--dsw-alias-state-error-primary, #e5484d)',
       fontSize: 12,
+      lineHeight: '18px',
+      marginTop: 10,
+      wordBreak: 'break-word',
+    }
+
+    const errDetailStyle = {
+      display: 'block',
+      marginTop: 4,
+      opacity: 0.85,
+      fontSize: 11,
       lineHeight: '16px',
-      marginTop: 8,
     }
 
     const statusStyle = {
@@ -1152,6 +1303,16 @@ window.__ModuleLoader__.load({
       lineHeight: '20px',
       color: 'var(--dsw-alias-label-primary, inherit)',
       marginTop: 10,
+      padding: '8px 10px',
+      borderRadius: 'var(--dsw-radius-sm, 8px)',
+      border: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25))',
+      cursor: 'pointer',
+    }
+
+    const optCheckedStyle = {
+      ...optStyle,
+      border: '1px solid var(--dsw-alias-state-error-primary, #e5484d)',
+      background: 'rgba(229, 72, 77, 0.06)',
     }
 
     const choiceListStyle = {
@@ -1170,6 +1331,47 @@ window.__ModuleLoader__.load({
       fontSize: 13,
       lineHeight: '20px',
       cursor: 'pointer',
+      padding: '8px 10px',
+      borderRadius: 'var(--dsw-radius-sm, 8px)',
+      border: '1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22))',
+    }
+
+    const choiceRowSelectedStyle = {
+      ...choiceRowStyle,
+      border: '1px solid var(--dsw-alias-state-error-primary, #e5484d)',
+      background: 'rgba(229, 72, 77, 0.06)',
+    }
+
+    const ERROR_CODE_KEYS = {
+      'agent-idle-timeout': 'error.agentIdleTimeout',
+      'agent-idle-error': 'error.agentIdleError',
+      'agent-idle-unavailable': 'error.agentIdleUnavailable',
+      'agent-scope-timeout': 'error.agentScopeTimeout',
+      'agent-scope-error': 'error.agentScopeError',
+      'delete-in-progress': 'error.deleteInProgress',
+      'persistence-delete-unsupported': 'error.persistenceUnsupported',
+      'persistence-capabilities-unknown': 'error.persistenceUnknown',
+      'session-release-unconfirmed': 'error.releaseUnconfirmed',
+      'detach-unsupported': 'error.detachUnsupported',
+      'scan-incomplete': 'error.scanIncomplete',
+      'log-removal-failed': 'error.logRemovalFailed',
+      'log-verify-failed': 'error.logRemovalFailed',
+      'not-found': 'error.notFound',
+      'request-timeout': 'error.requestTimeout',
+      'invalid-id': 'error.invalidId',
+    }
+
+    /** Map a host/network delete error into localized guidance plus diagnostic detail. */
+    function formatDeleteError(error, t) {
+      const code = error && typeof error.code === 'string' ? error.code : null
+      const rawMessage = error && error.message ? String(error.message) : String(error || '')
+      const key = code && ERROR_CODE_KEYS[code] ? ERROR_CODE_KEYS[code] : null
+      if (!key) return { summary: rawMessage, detail: null }
+      const summary = t(key)
+      return {
+        summary,
+        detail: rawMessage && rawMessage !== summary ? rawMessage : null,
+      }
     }
 
     const choiceTitleStyle = {
@@ -1229,7 +1431,7 @@ window.__ModuleLoader__.load({
      * clear "not found".
      */
     function lookupOnHost(want, settle) {
-      Promise.resolve(fetch(API_LIST))
+      fetchWithTimeout(API_LIST, undefined, FETCH_LIST_TIMEOUT_MS)
         .then((response) => {
           if (!response || !response.ok) throw new Error('list unavailable')
           return response.json()
@@ -1266,7 +1468,7 @@ window.__ModuleLoader__.load({
         const byId = snapshot && snapshot.byId ? snapshot.byId : null
         if (!byId) return true
         if (Object.keys(byId).length === 0) return true
-        return byId[sessionId] !== undefined
+        return lookupSummaryById(byId, sessionId) !== undefined
       } catch {
         return true
       }
@@ -1290,15 +1492,19 @@ window.__ModuleLoader__.load({
      * stay best-effort and can never turn a successful host delete into a retry.
      */
     async function performDelete(rt, targetId, t, onAccepted) {
-      const response = await fetch(API_DELETE, {
+      const response = await fetchWithTimeout(API_DELETE, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ sessionId: targetId }),
-      })
+      }, FETCH_DELETE_TIMEOUT_MS)
       let data = {}
       try { data = await response.json() } catch { /* keep {} */ }
       if (!response.ok || !data.ok) {
-        throw new Error(data.error || `delete failed (HTTP ${response.status})`)
+        const err = new Error(data.error || `delete failed (HTTP ${response.status})`)
+        if (typeof data.code === 'string') err.code = data.code
+        err.status = response.status
+        if (data.details !== undefined) err.details = data.details
+        throw err
       }
       const service = rt.services.sessions
       const workspace = rt.services.uiWorkspace
@@ -1426,7 +1632,7 @@ window.__ModuleLoader__.load({
           // a live entry point and may legitimately be ahead of the list snapshot.
           const explicit = Boolean(chosen && chosen.explicit)
           if (!targetId || (!explicit && !stillKnown(targetId, rt.services.sessions))) {
-            setError(t('dialog.staleTarget'))
+            setError({ summary: t('dialog.staleTarget'), detail: null })
             return
           }
           const seq = requestSeqRef.current + 1
@@ -1445,7 +1651,7 @@ window.__ModuleLoader__.load({
             if (!mountedRef.current || requestSeqRef.current !== seq) return
             busyRef.current = false
             setBusy(false)
-            setError(reason && reason.message ? reason.message : String(reason))
+            setError(formatDeleteError(reason, t))
           })
         }, [busy, acknowledged, target, selectedId, t])
 
@@ -1468,13 +1674,16 @@ window.__ModuleLoader__.load({
                 : t('dialog.deleteDesc')
 
         const body = []
-        body.push(h('div', { key: 'desc', style: metaStyle },
+        body.push(h('div', { key: 'desc', style: targetCardStyle },
           t('dialog.session'), target.title || t('dialog.untitled')))
         body.push(h('div', { key: 'descText', style: metaStyle }, description))
 
         if (ambiguous) {
           body.push(h('div', { key: 'choices', style: choiceListStyle },
-            candidates.map((candidate) => h('label', { key: candidate.sessionId, style: choiceRowStyle },
+            candidates.map((candidate) => h('label', {
+              key: candidate.sessionId,
+              style: selectedId === candidate.sessionId ? choiceRowSelectedStyle : choiceRowStyle,
+            },
               h('input', {
                 type: 'radio',
                 name: 'chameleon-delete-target',
@@ -1488,7 +1697,7 @@ window.__ModuleLoader__.load({
                 candidate.running ? h('span', { style: badgeStyle }, t('dialog.runningBadge')) : null,
                 h('span', { style: choiceIdStyle }, `${t('dialog.sessionId')}${candidate.sessionId}`))))))
         } else if (target.status === 'resolved' && target.sessionId) {
-          body.push(h('div', { key: 'sessionId', style: metaStyle }, `${t('dialog.sessionId')}${target.sessionId}`))
+          body.push(h('div', { key: 'sessionId', style: sessionIdPillStyle }, `${t('dialog.sessionId')}${target.sessionId}`))
         }
 
         if (deletable && (ambiguous ? candidates.some((candidate) => candidate.running && candidate.sessionId === selectedId) : target.running)) {
@@ -1496,7 +1705,7 @@ window.__ModuleLoader__.load({
         }
 
         if (deletable) {
-          body.push(h('label', { key: 'ack', style: optStyle },
+          body.push(h('label', { key: 'ack', style: acknowledged ? optCheckedStyle : optStyle },
             h('input', {
               type: 'checkbox',
               checked: acknowledged,
@@ -1507,7 +1716,13 @@ window.__ModuleLoader__.load({
         }
 
         if (busy) body.push(h('div', { key: 'busy', style: statusStyle }, t('dialog.deleting')))
-        if (error) body.push(h('div', { key: 'err', style: errStyle, role: 'alert' }, error))
+        if (error) {
+          const summary = typeof error === 'string' ? error : error.summary
+          const detail = error && typeof error === 'object' ? error.detail : null
+          body.push(h('div', { key: 'err', style: errStyle, role: 'alert' },
+            summary,
+            detail ? h('span', { style: errDetailStyle }, detail) : null))
+        }
 
         return h(Modal, {
           open: true,
@@ -1591,7 +1806,8 @@ window.__ModuleLoader__.load({
       try {
         const snapshot = sessionSnapshotOf(rt.services.sessions)
         const byId = snapshot ? snapshot.byId : null
-        return Boolean(byId && byId[sessionId] && byId[sessionId].running === true)
+        const summary = lookupSummaryById(byId, sessionId)
+        return Boolean(summary && summary.running === true)
       } catch {
         return false
       }
@@ -1602,19 +1818,32 @@ window.__ModuleLoader__.load({
         const { sessionId, useSessions } = props
         const t = (props && props.t) || rt.translate
         useLocaleRevision(rt)
-        const sessions = useSessions ? useSessions((state) => state) : undefined
-        const summary = sessions && sessions.byId ? sessions.byId[sessionId] : undefined
+        const [hovered, setHovered] = useState(false)
+        const selected = useSessions
+          ? useSessions((state) => (state && state.byId ? lookupSummaryById(state.byId, sessionId) : undefined))
+          : undefined
+        const summary = selected && selected.byId ? lookupSummaryById(selected.byId, sessionId) : selected
         const running = summary ? summary.running === true : false
 
         const openDialog = useCallback(() => {
           dispatchDeleteEvent(sessionId, summary && (summary.title || summary.displayTitle), running)
         }, [sessionId, summary, running])
 
+        const style = hovered
+          ? {
+            ...btnStyle,
+            color: 'var(--dsw-alias-state-error-primary, #e5484d)',
+            background: 'rgba(229, 72, 77, 0.08)',
+          }
+          : btnStyle
+
         return h('button', {
           type: 'button',
           title: running ? t('button.titleRunning') : t('button.title'),
           'aria-label': t('button.title'),
-          style: btnStyle,
+          style,
+          onMouseEnter: () => setHovered(true),
+          onMouseLeave: () => setHovered(false),
           onClick: openDialog,
         }, h(TrashIcon, { size: 16 }))
       }
@@ -1653,7 +1882,7 @@ window.__ModuleLoader__.load({
       const menus = serviceValue(scope, 'contextMenus')
       if (!menus || typeof menus.register !== 'function') return
 
-      if (slots && typeof slots.inject === 'function') {
+      if (slots && typeof slots.inject === 'function' && rt.markIconRegistered()) {
         slots.inject('contextMenu.icon', () => slots.register({
           name: 'contextMenu.icon',
           key: CONTEXT_MENU_ICON_KEY,
@@ -1812,6 +2041,9 @@ window.__ModuleLoader__.load({
       pickCandidates,
       titleCandidates,
       validSessionId,
+      formatDeleteError,
+      lookupSummaryById,
+      fetchWithTimeout,
     }
 
     return { apply, inject, __test }

@@ -1,37 +1,7 @@
 /**
  * Live-session safety: bounded stop/wait, flush, detach and release verification.
  */
-import { DeleteError, errorCode, sessionIdVariants } from './core.js'
-
-const SETTLE_TIMEOUT = Symbol('settle-timeout')
-
-/**
- * Await one operation for at most `ms`, reporting a timeout instead of letting it
- * look like success. `start` is a thunk so a synchronous throw is captured too.
- *
- * @returns `{ ok: true, value }` on settlement, otherwise
- *   `{ ok: false, timedOut }` — never a silent success.
- */
-async function settleWithin(start, ms) {
-  let timer = null
-  try {
-    const pending = Promise.resolve(typeof start === 'function' ? start() : start)
-    const value = await Promise.race([
-      pending,
-      new Promise((resolve) => {
-        // Never unref: the wait itself must keep the loop alive long enough to
-        // time out, otherwise an awaited call would never settle.
-        timer = setTimeout(() => resolve(SETTLE_TIMEOUT), ms)
-      }),
-    ])
-    if (value === SETTLE_TIMEOUT) return { ok: false, timedOut: true, error: null, value: undefined }
-    return { ok: true, timedOut: false, error: null, value }
-  } catch (error) {
-    return { ok: false, timedOut: false, error, value: undefined }
-  } finally {
-    if (timer !== null) clearTimeout(timer)
-  }
-}
+import { DeleteError, errorCode, sessionIdVariants, settleWithin } from './core.js'
 
 /** Time-boxed quiescence: a stuck driver must never block the deletion forever. */
 const DEFAULT_STOP_TIMEOUT_MS = 15000
@@ -170,6 +140,7 @@ function stopSessionJobs(ctx, sessionId) {
       let outcome
       try {
         outcome = jobs.kill(job.id, job.owner, 'session deleted')
+        if (outcome && typeof outcome.catch === 'function') outcome.catch(() => {})
       } catch (error) {
         report.failed.push({ id: job.id, error: errorCode(error) })
         continue
@@ -257,7 +228,8 @@ async function stopLiveWork(ctx, sessionId, limits) {
 
   if (typeof live.cancel === 'function') {
     try {
-      live.cancel({ kind: 'user' })
+      const cancelled = live.cancel({ kind: 'user' })
+      if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(() => {})
       agent.cancelRequested = true
     } catch (error) {
       agent.cancelError = errorCode(error)
@@ -308,9 +280,10 @@ async function stopLiveWork(ctx, sessionId, limits) {
   return { blocked: null, agent, jobs, warnings }
 }
 
-/** Drain pending writes while the session is still alive. */
-async function flushSessionIfLive(ctx, sessionId) {
-  const sessions = ctx.get('sessions')
+/** Drain pending writes while the session is still alive, bounded by `timeoutMs`. */
+async function flushSessionIfLive(ctx, sessionId, timeoutMs = DEFAULT_DISPOSE_TIMEOUT_MS) {
+  let sessions
+  try { sessions = ctx.get('sessions') } catch { return false }
   if (!sessions || typeof sessions.get !== 'function') return false
   let flushed = false
   for (const variant of sessionIdVariants(sessionId)) {
@@ -318,12 +291,8 @@ async function flushSessionIfLive(ctx, sessionId) {
     try { session = sessions.get(variant) } catch { session = undefined }
     if (!session) continue
     if (typeof sessions.flush === 'function') {
-      try {
-        await sessions.flush(session)
-        flushed = true
-      } catch {
-        /* the log removal below still applies */
-      }
+      const settled = await settleWithin(() => sessions.flush(session), timeoutMs)
+      if (settled.ok) flushed = true
     }
   }
   return flushed
@@ -378,14 +347,18 @@ function detachLiveSession(ctx, sessionId, cascade = null) {
   if (!sessions) return false
   const store = sessions.store
   if (!store || typeof store.get !== 'function') {
+    if (typeof sessions.get !== 'function') {
+      failDetach(
+        `session ${sessionId} cannot be checked: this DSH session store exposes neither store.get nor sessions.get`,
+        'session-store-shape-unsupported',
+      )
+    }
     let liveEntry = false
-    if (typeof sessions.get === 'function') {
-      for (const variant of sessionIdVariants(sessionId)) {
-        try {
-          if (sessions.get(variant) !== undefined) liveEntry = true
-        } catch {
-          liveEntry = true
-        }
+    for (const variant of sessionIdVariants(sessionId)) {
+      try {
+        if (sessions.get(variant) !== undefined) liveEntry = true
+      } catch {
+        liveEntry = true
       }
     }
     if (!liveEntry) return false
@@ -405,7 +378,8 @@ function detachLiveSession(ctx, sessionId, cascade = null) {
     let failure = null
     if (typeof entry.detach === 'function') {
       try {
-        entry.detach()
+        const res = entry.detach()
+        if (res && typeof res.catch === 'function') res.catch(() => {})
         detached = true
         continue
       } catch (error) {
@@ -414,7 +388,8 @@ function detachLiveSession(ctx, sessionId, cascade = null) {
     }
     if (detachEntered) {
       try {
-        detachEntered(entry)
+        const res = detachEntered(entry)
+        if (res && typeof res.catch === 'function') res.catch(() => {})
         detached = true
         continue
       } catch (error) {
@@ -549,16 +524,12 @@ function readPersistenceCapabilities(ctx) {
   return { persistence, supported: null, error: 'capabilities-shape-invalid' }
 }
 
-/** Release every held deletion reservation best-effort without throwing. */
-async function releaseDeletionReservations(reservations) {
+/** Release every held deletion reservation best-effort without throwing or hanging. */
+async function releaseDeletionReservations(reservations, timeoutMs = DEFAULT_DISPOSE_TIMEOUT_MS) {
   for (const entry of Array.isArray(reservations) ? reservations : []) {
     const reservation = entry && entry.reservation ? entry.reservation : entry
     if (!reservation || typeof reservation.release !== 'function') continue
-    try {
-      await reservation.release()
-    } catch {
-      /* reservation may already be released or deleted */
-    }
+    await settleWithin(() => reservation.release(), timeoutMs)
   }
 }
 
@@ -615,7 +586,8 @@ async function acquireDeletionReservations(persistence, sessionId, timeoutMs) {
         if (name === 'SessionPersistenceNotFoundError') {
           break
         }
-        if (reserved.error && reserved.error.code === 'SESSION_DELETE_UNSUPPORTED') {
+        if ((reserved.error && reserved.error.code === 'SESSION_DELETE_UNSUPPORTED')
+          || name === 'SessionDeleteUnsupportedError') {
           await releaseDeletionReservations(reservations)
           return { lease: 'unsupported', leaseEvidence: 'deletion-reservation', attempts, error: 'SESSION_DELETE_UNSUPPORTED', reservations: [] }
         }

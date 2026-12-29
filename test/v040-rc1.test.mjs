@@ -705,9 +705,9 @@ describe('DSH 0.4.0-rc.1: client localStorage keys & contentWidth protection', (
 })
 
 describe('DSH 0.4.0-rc.1: engines.dsh compatibility gate', () => {
-  test('12) package.json version is 2.7.0 and engines.dsh admits 0.4.0-rc.1 while rejecting 0.5.0', () => {
+  test('12) package.json version is 2.7.1 and engines.dsh admits 0.4.0-rc.1 while rejecting 0.5.0', () => {
     const pkg = JSON.parse(readFileSync(PKG_PATH, 'utf8'))
-    assert.equal(pkg.version, '2.7.0')
+    assert.equal(pkg.version, '2.7.1')
     assert.equal(pkg.engines.dsh, '^0.3.0-rc.2 || ^0.4.0-alpha.1')
     assert.equal(satisfiesCaretWithPrerelease('0.3.0-rc.2', pkg.engines.dsh), true)
     assert.equal(satisfiesCaretWithPrerelease('0.4.0-alpha.1', pkg.engines.dsh), true)

@@ -30,11 +30,11 @@
 插件只发布在 GitHub 上，装法和其他 GitHub 插件一样。
 
 ```sh
-dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.7.0
+dsh plugin --profile <profile> add github:SUKJG1052/DSH-Plugin-Session-Delete#v2.7.1
 dsh --profile <profile> --dump-config   # 可选：确认配置树里出现 chameleon-session-delete
 ```
 
-**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.7.0` →「安装」→ 重启 DSH。
+**在界面里装**：侧边栏 →「插件」页 →「添加插件」→ 在「包名或地址」里粘贴 `github:SUKJG1052/DSH-Plugin-Session-Delete#v2.7.1` →「安装」→ 重启 DSH。
 
 **升级**：界面里「卸载 → 再装新版」（安装对话框自己会提示：安装后暂不支持自动更新）；命令行把版本号换成新版再 `add` 一次即可 —— 只要包名不变，pnpm 会替换成新版本。
 
@@ -64,7 +64,7 @@ dsh plugin --profile <profile> remove @sukjg1052/dsh-plugin-session-delete
 
 | DSH 版本 | 状态 |
 | --- | --- |
-| **0.4.0-rc.1** | 支持（本版）：核对安装目录 `app.asar` 中的持久化、工作区、会话检索与客户端契约，接入 `SessionPersistence.capabilities()` / `reserveDeletion()`、过滤 `~deleting-*` 残留目录、清理 `WorkspaceRegistry.headers`、更新客户端 `localStorage` 键并保护 `dsh.conversation.contentWidth`，`npm test` 全绿（3 套冒烟 + 116 项） |
+| **0.4.0-rc.1** | 支持（本版）：核对安装目录 `app.asar` 中的持久化、工作区、会话检索与客户端契约，接入 `SessionPersistence.capabilities()` / `reserveDeletion()`、过滤 `~deleting-*` 残留目录、清理 `WorkspaceRegistry.headers`、更新客户端 `localStorage` 键并保护 `dsh.conversation.contentWidth`，`npm test` 全绿（3 套冒烟 + 134 项） |
 | **0.4.0-alpha.1** | 支持（向下兼容）：保留无 `capabilities()` / `reserveDeletion()` 时回退到 `open(id, 'write')` 写租约探针的路径；已通过 0.3.x / 0.4.0-alpha.1 回归测试 |
 | 0.4.x 后续预发布与正式版（rc.2+、0.4.0 及补丁） | 版本门放行（`^0.4.0-alpha.1` 展开为 `>=0.4.0-alpha.1 <0.5.0-0`）；未逐版实测。活会话删除前会核对 `sessions` registry 与 SessionStore 私有 entry 形状，无法证明可安全释放时以 `500` / `409` 拒绝 |
 | 0.3.x 全集（0.3.0-rc.2 ~ 0.3.9） | 版本门放行（`^0.3.0-rc.2` 展开为 `>=0.3.0-rc.2 <0.4.0-0`）；0.3.0-rc.2 ~ 0.3.0-rc.4 由 v2.5.0 实测重新加载与删除，本版改动的代码路径在上限版本之外未逐版实测。整机删除回放未记录 |
@@ -98,7 +98,7 @@ v2.3.0 的 DSH 0.3.0-rc.1 适配（运行时契约核对、`contextMenus` 目标
 v2.4.1 的宿主端模块化、客户端 runtime 化、安全网恢复与失败报告修复同样由 **DeepSeek V4.1 Flash** 完成并验证。
 v2.4.2 的 DSH 0.3.0-rc.3 兼容性核对、版本范围更新、回归测试与实际加载验证同样由 **DeepSeek V4.1 Flash** 完成；本版还纳入此前未发布的评审修复（实现者未记录）。
 v2.5.0 的根因初判、rc.3 与 rc.4 包差异核对及测试基线由 **DeepSeek V4.1 Flash** 完成；SemVer 范围恢复、客户端可选原语降级、回归测试补充、中英文文档更新、隔离实例实际删除与桌面端重新加载验证由 **DeepSeek Flash**（运行时模型路由 `deepseek-official/deepseek-flash`）完成。
-v2.6.0（DSH 0.4.0-alpha.1 适配与发布前评审修复）：0.4.0-alpha.1 适配由 **DeepSeek V4.1 Flash** 完成（`engines.dsh` 扩展为 `^0.3.0-rc.2 || ^0.4.0-alpha.1`、`stopSessionJobs` 三态枚举重写、`isMainSession` 对 `retainedBy.mainView` 与 `retainedFacets.conversation` 的判定补强、删除后跳转改用 `startSession()` 并移除失效的 `clearMain` 调用，以及 SemVer 交叉验证、30 项新增测试与 `plugin_manager` 实测）；发布前代码评审、边界缺陷与并发竞态修复（级联子会话 `limits` 透传、工作区记账变更判定、规范化 `visited` / `inFlight` 键、写租约探针剩余预算与变体拼法、日志大小 `statSync` 预检、Windows 目录型附件只读子文件清理、附件引用扫描异步让出事件循环、客户端 `dsh.sessions.current` 左边界匹配与弹窗并发/定时器清理）以及 6 项新增回归测试（`npm test` 3 套冒烟 + 93 项全绿）由 **Antigravity（Gemini）** 完成。v2.6.1（深度审计与安全性/可靠性修复）：弹窗首次删除后 `busyRef` 锁死修复、附件符号链接 `chmod` 加固（`0o700`/`0o600` 并跳过符号链接）与跨桶新鲜度判定、损坏 `.jsonl.zstd` 识别与 zstd 解压上限（128 MiB）、`stopSessionJobs` 归属与去重修复、`sweepOrphans` 保护未落盘活会话、`agents.get` / `probe.exists` / 租约变体预算 fail-closed 加固、补齐 `duplicateResult.jobs` 0.4.0 字段、客户端 `genui` 短 id 边界 / 空 `childSessionId` / 延迟到达 `contextMenus` 注销旧菜单项修复，以及 11 项新增回归测试（`npm test` 3 套冒烟 + 104 项全绿）由 **Antigravity（Gemini）** 完成。v2.7.0（DSH 0.4.0-rc.1 适配）：对照已安装的 DSH 0.4.0-rc.1 `app.asar` 核对持久化、工作区、会话检索与客户端契约，接入 `SessionPersistence.capabilities()` / `reserveDeletion()`（含跨进程锁、回滚、超时延迟释放、SQLite `delete: false` 前置拒绝及 `reservation.delete()` 失败不绕过删盘）、`~deleting-*` 残留目录过滤、`WorkspaceRegistry.headers` 清理、客户端 0.4.0-rc.1 `localStorage` 键适配与 `dsh.conversation.contentWidth` 保护，以及新增 12 项 `test/v040-rc1.test.mjs` 测试（`npm test` 3 套冒烟 + 116 项全绿）由 **Antigravity（Gemini）** 完成。维护者 **SUKJG1052** 负责需求、审阅与发布。
+v2.6.0（DSH 0.4.0-alpha.1 适配与发布前评审修复）：0.4.0-alpha.1 适配由 **DeepSeek V4.1 Flash** 完成（`engines.dsh` 扩展为 `^0.3.0-rc.2 || ^0.4.0-alpha.1`、`stopSessionJobs` 三态枚举重写、`isMainSession` 对 `retainedBy.mainView` 与 `retainedFacets.conversation` 的判定补强、删除后跳转改用 `startSession()` 并移除失效的 `clearMain` 调用，以及 SemVer 交叉验证、30 项新增测试与 `plugin_manager` 实测）；发布前代码评审、边界缺陷与并发竞态修复（级联子会话 `limits` 透传、工作区记账变更判定、规范化 `visited` / `inFlight` 键、写租约探针剩余预算与变体拼法、日志大小 `statSync` 预检、Windows 目录型附件只读子文件清理、附件引用扫描异步让出事件循环、客户端 `dsh.sessions.current` 左边界匹配与弹窗并发/定时器清理）以及 6 项新增回归测试（`npm test` 3 套冒烟 + 93 项全绿）由 **Antigravity（Gemini）** 完成。v2.6.1（深度审计与安全性/可靠性修复）：弹窗首次删除后 `busyRef` 锁死修复、附件符号链接 `chmod` 加固（`0o700`/`0o600` 并跳过符号链接）与跨桶新鲜度判定、损坏 `.jsonl.zstd` 识别与 zstd 解压上限（128 MiB）、`stopSessionJobs` 归属与去重修复、`sweepOrphans` 保护未落盘活会话、`agents.get` / `probe.exists` / 租约变体预算 fail-closed 加固、补齐 `duplicateResult.jobs` 0.4.0 字段、客户端 `genui` 短 id 边界 / 空 `childSessionId` / 延迟到达 `contextMenus` 注销旧菜单项修复，以及 11 项新增回归测试（`npm test` 3 套冒烟 + 104 项全绿）由 **Antigravity（Gemini）** 完成。v2.7.0（DSH 0.4.0-rc.1 适配）：对照已安装的 DSH 0.4.0-rc.1 `app.asar` 核对持久化、工作区、会话检索与客户端契约，接入 `SessionPersistence.capabilities()` / `reserveDeletion()`（含跨进程锁、回滚、超时延迟释放、SQLite `delete: false` 前置拒绝及 `reservation.delete()` 失败不绕过删盘）、`~deleting-*` 残留目录过滤、`WorkspaceRegistry.headers` 清理、客户端 0.4.0-rc.1 `localStorage` 键适配与 `dsh.conversation.contentWidth` 保护，以及新增 12 项 `test/v040-rc1.test.mjs` 测试（`npm test` 3 套冒烟 + 116 项全绿）由 **Antigravity（Gemini）** 完成。v2.7.1（全链路崩溃安全、文件系统防护、并发与客户端体验加固）：统一 `settleWithin` 并抑制超时后迟到拒绝防止 `UnhandledPromiseRejection`、新增 `removePathSafe` 与 Windows 保留名拒绝、流式 `collectLogHashesFromDir` 与附件 GC 提前终止扫描、目录型附件嵌套新文件新鲜度保护、异步 `table.get()` 与级联响应形状校验、`flush` / `release` / `stat` / `delete` 超时边界、`isDeletionInFlight` 并发保护、HTTP 请求体 `408` 超时与 `HEAD` 列表响应、客户端 `fetchWithTimeout` / 双语错误码映射 `formatDeleteError` / 弹窗视觉打磨，以及新增 18 项 `test/hardening.test.mjs` 测试（`npm test` 3 套冒烟 + 134 项全绿）由 **Antigravity（Gemini）** 完成。维护者 **SUKJG1052** 负责需求、审阅与发布。
 
 [English version →](README.en.md)
 

@@ -5,12 +5,14 @@
  * startup probe. Host implementation lives in responsibility-focused native ESM
  * modules under ./host/; this entry is the composition root. No build step.
  */
-import { DeleteError, messageOf } from './host/core.js'
+import { DeleteError, messageOf, settleWithin } from './host/core.js'
 import { deleteSessionCore } from './host/delete-session.js'
 import { listSessions, sweepOrphans } from './host/sessions.js'
 
 /** Largest delete request body accepted (the payload is one session id). */
 const MAX_REQUEST_BYTES = 64 * 1024
+/** Deadline for reading the delete HTTP request body stream. */
+const REQUEST_BODY_TIMEOUT_MS = 10000
 
 /**
  * Plugin entry (host half): HTTP routes and start probe.
@@ -49,37 +51,53 @@ const statusOf = (error) => (error instanceof DeleteError && typeof error.status
  *
  * @returns `{ ok: true, value }` or `{ ok: false, status: 400 | 413, error }`.
  */
-async function readJsonLimited(request, maxBytes) {
-  const header = request.headers.get('content-length')
+async function readJsonLimited(request, maxBytes, timeoutMs = REQUEST_BODY_TIMEOUT_MS) {
+  const header = request && request.headers && typeof request.headers.get === 'function'
+    ? request.headers.get('content-length')
+    : null
   if (header !== null) {
     const declared = Number(header)
     if (Number.isFinite(declared) && declared > maxBytes) {
-      return { ok: false, status: 413, error: 'request body too large' }
+      return { ok: false, status: 413, code: 'payload-too-large', error: 'request body too large' }
     }
   }
-  if (!request.body || typeof request.body.getReader !== 'function') {
-    return { ok: false, status: 400, error: 'invalid JSON body' }
+  if (!request || !request.body || typeof request.body.getReader !== 'function') {
+    return { ok: false, status: 400, code: 'invalid-json', error: 'invalid JSON body' }
   }
   const reader = request.body.getReader()
+  const deadline = Date.now() + timeoutMs
   const chunks = []
   let total = 0
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        try { await reader.cancel() } catch { /* stream already closed */ }
+        return { ok: false, status: 408, code: 'request-timeout', error: 'request body timeout' }
+      }
+      const chunkRes = await settleWithin(() => reader.read(), remaining)
+      if (chunkRes.timedOut) {
+        try { await reader.cancel() } catch { /* stream already closed */ }
+        return { ok: false, status: 408, code: 'request-timeout', error: 'request body timeout' }
+      }
+      if (!chunkRes.ok) {
+        return { ok: false, status: 400, code: 'invalid-request-body', error: 'invalid request body' }
+      }
+      const { done, value } = chunkRes.value || {}
       if (done) break
       if (!(value instanceof Uint8Array)) {
         try { await reader.cancel() } catch { /* stream already closed */ }
-        return { ok: false, status: 400, error: 'invalid request body' }
+        return { ok: false, status: 400, code: 'invalid-request-body', error: 'invalid request body' }
       }
       total += value.byteLength
       if (total > maxBytes) {
         try { await reader.cancel() } catch { /* stream already closed */ }
-        return { ok: false, status: 413, error: 'request body too large' }
+        return { ok: false, status: 413, code: 'payload-too-large', error: 'request body too large' }
       }
       chunks.push(value)
     }
-  } catch {
-    return { ok: false, status: 400, error: 'invalid request body' }
+  } finally {
+    try { reader.releaseLock() } catch { /* already released */ }
   }
   try {
     const bytes = new Uint8Array(total)
@@ -90,7 +108,7 @@ async function readJsonLimited(request, maxBytes) {
     }
     return { ok: true, value: JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) }
   } catch {
-    return { ok: false, status: 400, error: 'invalid JSON body' }
+    return { ok: false, status: 400, code: 'invalid-json', error: 'invalid JSON body' }
   }
 }
 
@@ -106,20 +124,27 @@ function errorBody(error) {
 
 function apply(ctx) {
   ctx.inject(['connection'], (scope) => {
-    scope.connection.fetch.register({
+    const disposeList = scope.connection.fetch.register({
       path: '/api/chameleon.session.list',
       methods: ['GET', 'HEAD'],
       requestBody: 'buffered',
-      fetch: async () => {
+      fetch: async (request) => {
         try {
-          return json({ ok: true, sessions: await listSessions(ctx) })
+          const sessions = await listSessions(ctx)
+          if (request && request.method === 'HEAD') {
+            return new Response(null, { status: 200, headers: JSON_HEADERS })
+          }
+          return json({ ok: true, sessions })
         } catch (error) {
           return json(errorBody(error), 500)
         }
       },
     })
+    if (typeof disposeList === 'function' && typeof scope.effect === 'function') {
+      scope.effect(() => disposeList)
+    }
 
-    scope.connection.fetch.register({
+    const disposeDelete = scope.connection.fetch.register({
       path: '/api/chameleon.session.delete',
       methods: ['POST'],
       // Streaming mode keeps DSH's bridge from buffering the body under its
@@ -127,10 +152,10 @@ function apply(ctx) {
       requestBody: 'streaming',
       fetch: async (request) => {
         const body = await readJsonLimited(request, MAX_REQUEST_BYTES)
-        if (!body.ok) return json({ ok: false, error: body.error }, body.status)
+        if (!body.ok) return json({ ok: false, error: body.error, code: body.code }, body.status)
         const sessionId = body.value && body.value.sessionId
         if (typeof sessionId !== 'string' || sessionId === '') {
-          return json({ ok: false, error: 'sessionId required' }, 400)
+          return json({ ok: false, error: 'sessionId required', code: 'missing-session-id' }, 400)
         }
         try {
           return json(await deleteSessionCore(ctx, sessionId))
@@ -139,16 +164,21 @@ function apply(ctx) {
         }
       },
     })
+    if (typeof disposeDelete === 'function' && typeof scope.effect === 'function') {
+      scope.effect(() => disposeDelete)
+    }
   })
 
   // One read-only probe per start: residue from older versions or manual cleanup
   // may otherwise go unnoticed. It only reads and logs and never applies changes.
   ctx.inject(['storageDomain', 'workspaceRegistry'], (scope) => {
     scope.effect(() => {
+      let disposed = false
+      const targetCtx = typeof scope.get === 'function' ? scope : ctx
       const timer = setTimeout(() => {
-        sweepOrphans(scope, { dryRun: true })
+        sweepOrphans(targetCtx, { dryRun: true })
           .then((report) => {
-            if (report.skipped || report.incomplete) return
+            if (disposed || report.skipped || report.incomplete) return
             const total = report.candidates.projRows.length
               + report.candidates.accounting.length
               + report.candidates.emptyDirs.length
@@ -162,7 +192,10 @@ function apply(ctx) {
           .catch(() => { /* a probe never fails the plugin */ })
       }, 10000)
       if (typeof timer.unref === 'function') timer.unref()
-      return () => clearTimeout(timer)
+      return () => {
+        disposed = true
+        clearTimeout(timer)
+      }
     })
   })
 }

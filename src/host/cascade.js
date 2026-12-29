@@ -2,7 +2,7 @@
  * Cascade cleanup: scheduled tasks and the subagent subtree.
  * Child deletion is injected by the caller; this module never imports the delete chain.
  */
-import { errorCode, sessionIdVariants } from './core.js'
+import { canonicalSessionKey, errorCode, sessionIdVariants } from './core.js'
 
 /**
  * Hard ceiling for one subagent cleanup. The orchestrator passes the remaining
@@ -52,10 +52,14 @@ async function cleanupSchedules(ctx, sessionId) {
     report.failed.push({ id: null, stage: 'catalog', error: errorCode(error) })
     return report
   }
+  if (!Array.isArray(tasks)) {
+    report.failed.push({ id: null, stage: 'catalog', error: 'schedule-catalog-shape-invalid' })
+    return report
+  }
 
   const variants = sessionIdVariants(sessionId)
   const seen = new Set()
-  for (const task of tasks || []) {
+  for (const task of tasks) {
     if (!task || typeof task.id !== 'string' || task.id === '') continue
     if (seen.has(task.id)) {
       report.skipped.push({ id: task.id, reason: 'duplicate' })
@@ -133,15 +137,19 @@ async function cleanupSubagents(ctx, sessionId, deleteChild, options = {}) {
     report.failed.push({ id: null, stage: 'list-descendants', error: errorCode(error) })
     return report
   }
+  if (!Array.isArray(descendants)) {
+    report.failed.push({ id: null, stage: 'list-descendants', error: 'descendants-shape-invalid' })
+    return report
+  }
 
   const children = []
   const seen = new Set()
-  for (const entry of descendants || []) {
+  for (const entry of descendants) {
     if (!entry || typeof entry.id !== 'string' || entry.id === '') {
       report.failed.push({ id: null, stage: 'list-descendants', error: 'invalid-descendant' })
       continue
     }
-    const seenKey = (entry.id.startsWith('session-') ? entry.id.slice('session-'.length) : entry.id) || entry.id
+    const seenKey = canonicalSessionKey(entry.id) || entry.id
     if (seen.has(seenKey)) {
       report.skipped.push({ id: entry.id, reason: 'duplicate' })
       continue
@@ -176,7 +184,10 @@ async function cleanupSubagents(ctx, sessionId, deleteChild, options = {}) {
 
   for (const id of children) {
     if (typeof subagents.interrupt === 'function') {
-      try { subagents.interrupt(id, { kind: 'user' }) } catch { /* already settled */ }
+      try {
+        const res = subagents.interrupt(id, { kind: 'user' })
+        if (res && typeof res.catch === 'function') res.catch(() => {})
+      } catch { /* already settled */ }
     }
   }
 

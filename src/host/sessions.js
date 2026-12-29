@@ -6,6 +6,7 @@ import { encodeSegment, errorCode, sessionIdVariants } from './core.js'
 import { emptyProjectDirs, sessionLogScan } from './logs.js'
 import { gcOrphanAttachments } from './attachments.js'
 import { asStrings, deleteProjectionRowVerified, projectionCache } from './storage.js'
+import { isDeletionInFlight } from './delete-session.js'
 
 function safeGet(ctx, name) {
   if (!ctx || typeof ctx.get !== 'function') return { ok: true, value: undefined }
@@ -29,7 +30,8 @@ async function listSessions(ctx) {
       const title = rows.title && rows.title.val
       let running = false
       try {
-        running = Boolean(agents && typeof agents.get === 'function' && agents.get(id))
+        running = Boolean(agents && typeof agents.get === 'function'
+          && sessionIdVariants(id).some((variant) => Boolean(agents.get(variant))))
       } catch {
         running = false
       }
@@ -70,7 +72,8 @@ function existsOnDisk(storedNames, id) {
  *  - candidates, actual removals, skips and failures are reported separately, so
  *    "attempted" can never be read as "deleted".
  */
-async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
+async function sweepOrphans(ctx, options = {}) {
+  const { dryRun = true, attachments = false } = options && typeof options === 'object' ? options : {}
   const scan = sessionLogScan()
   const report = {
     dryRun,
@@ -112,15 +115,30 @@ async function sweepOrphans(ctx, { dryRun = true, attachments = false } = {}) {
   } else {
     liveSessions = sessionsRes.value || null
   }
+  const agentsRes = safeGet(ctx, 'agents')
+  const liveAgents = agentsRes.ok && agentsRes.value && typeof agentsRes.value.get === 'function'
+    ? agentsRes.value
+    : null
   const isLiveSession = (id) => {
-    if (!liveSessions) return false
-    for (const variant of sessionIdVariants(id)) {
-      try {
-        if (liveSessions.get(variant) !== undefined) return true
-      } catch (error) {
-        report.incomplete = true
-        report.failures.push({ part: 'sessions', id, error: errorCode(error) })
-        return true
+    if (isDeletionInFlight(id)) return true
+    if (liveSessions) {
+      for (const variant of sessionIdVariants(id)) {
+        try {
+          if (liveSessions.get(variant) !== undefined) return true
+        } catch (error) {
+          report.incomplete = true
+          report.failures.push({ part: 'sessions', id, error: errorCode(error) })
+          return true
+        }
+      }
+    }
+    if (liveAgents) {
+      for (const variant of sessionIdVariants(id)) {
+        try {
+          if (liveAgents.get(variant)) return true
+        } catch {
+          return true
+        }
       }
     }
     return false
@@ -301,6 +319,13 @@ async function applyAccountingRemoval(registry, { kind, id }) {
       let ids = []
       try { ids = asStrings(workspace && workspace.sessionIds) } catch { continue }
       if (ids.includes(id)) return 'workspace-still-lists-session'
+    }
+    try {
+      if (registry.headers instanceof Map) {
+        for (const variant of sessionIdVariants(id)) registry.headers.delete(variant)
+      }
+    } catch {
+      /* private index is optional and best-effort */
     }
     return true
   } catch (error) {

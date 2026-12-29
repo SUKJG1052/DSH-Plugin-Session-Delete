@@ -49,7 +49,7 @@ async function projectionRowExists(ctx, sessionId) {
   if (typeof table.get !== 'function') return null
   try {
     for (const variant of sessionIdVariants(sessionId)) {
-      if (table.get(variant) !== undefined) return true
+      if ((await table.get(variant)) !== undefined) return true
     }
     return false
   } catch {
@@ -84,11 +84,12 @@ async function deleteProjectionRowVerified(table, key, { rounds = PROJECTION_DEL
   if (typeof table.get !== 'function') {
     return { removed: false, failure: { id: key, error: 'get-unavailable' } }
   }
+  const slotCount = Number.isFinite(rounds) && rounds >= 1 ? Math.floor(rounds) : PROJECTION_DELETE_ROUNDS
   let existed = false
-  for (let round = 0; round < rounds; round += 1) {
+  for (let round = 0; round < slotCount; round += 1) {
     let before
     try {
-      before = table.get(key)
+      before = await table.get(key)
     } catch (error) {
       return { removed: false, failure: { id: key, error: errorCode(error) } }
     }
@@ -106,7 +107,7 @@ async function deleteProjectionRowVerified(table, key, { rounds = PROJECTION_DEL
   }
   let after
   try {
-    after = table.get(key)
+    after = await table.get(key)
   } catch (error) {
     return { removed: false, failure: { id: key, error: errorCode(error) } }
   }
@@ -255,6 +256,7 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
   } catch {
     return removed
   }
+  const variantSet = new Set(variants)
   try {
     if (domain && typeof domain.table === 'function') {
       const table = domain.table('workspaces')
@@ -262,9 +264,9 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
         for (const [workspaceId, record] of table.entries()) {
           const ids = record && Array.isArray(record.sessionIds) ? record.sessionIds : null
           if (!ids) continue
-          const ghosts = ids.filter((id) => variants.includes(id))
-          if (ghosts.length === 0) continue
-          await table.put(workspaceId, { ...record, sessionIds: ids.filter((id) => !variants.includes(id)) })
+          const kept = ids.filter((id) => !variantSet.has(String(id)))
+          if (kept.length === ids.length) continue
+          await table.put(workspaceId, { ...record, sessionIds: kept })
           removed = true
         }
       }
@@ -280,11 +282,11 @@ async function cleanupWorkspaceAccounting(ctx, sessionId) {
         const next = { ...state }
         let changed = false
         if (Array.isArray(state.archivedSessionIds)) {
-          const kept = state.archivedSessionIds.filter((id) => !variants.includes(id))
+          const kept = state.archivedSessionIds.filter((id) => !variantSet.has(String(id)))
           if (kept.length !== state.archivedSessionIds.length) { next.archivedSessionIds = kept; changed = true }
         }
         if (Array.isArray(state.pinnedSessionIds)) {
-          const kept = state.pinnedSessionIds.filter((id) => !variants.includes(id))
+          const kept = state.pinnedSessionIds.filter((id) => !variantSet.has(String(id)))
           if (kept.length !== state.pinnedSessionIds.length) { next.pinnedSessionIds = kept; changed = true }
         }
         if (changed) {

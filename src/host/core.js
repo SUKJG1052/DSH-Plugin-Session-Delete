@@ -52,15 +52,21 @@ function encodeSegment(raw) {
   let out = ''
   for (let index = 0; index < raw.length; index += 1) {
     const code = raw.charCodeAt(index)
-    const char = String.fromCharCode(code)
-    if (char !== '~' && /^[A-Za-z0-9._-]$/.test(char)) out += char
+    const isSafe = (code >= 0x41 && code <= 0x5a) // A-Z
+      || (code >= 0x61 && code <= 0x7a) // a-z
+      || (code >= 0x30 && code <= 0x39) // 0-9
+      || code === 0x2e // .
+      || code === 0x5f // _
+      || code === 0x2d // -
+    if (isSafe) out += raw[index]
     else out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
   }
   return out
 }
 
 function dshHome() {
-  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+  const configured = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : ''
+  return path.resolve(configured || path.join(os.homedir(), '.dsh'))
 }
 
 function sessionsRoot() {
@@ -96,7 +102,8 @@ function readDirSafe(dir) {
 }
 
 const MAX_SESSION_ID_LENGTH = 200
-const UNSAFE_SESSION_ID_CHARS = /[\\/:*?"<>|\u0000-\u001f]/
+const UNSAFE_SESSION_ID_CHARS = /[\\/:*?"<>|\u0000-\u001f\u007f]/
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
 
 function normalizeSessionId(value) {
   if (typeof value !== 'string') return null
@@ -105,7 +112,121 @@ function normalizeSessionId(value) {
   if (id === '.' || id === '..') return null
   if (UNSAFE_SESSION_ID_CHARS.test(id)) return null
   if (id.endsWith('.') || id.endsWith(' ')) return null
+  if (WINDOWS_RESERVED_NAME_RE.test(id)) return null
   return id
+}
+
+/**
+ * Canonical deduplication key for a session id: strips a single leading
+ * `session-` prefix when non-empty remainder follows.
+ */
+function canonicalSessionKey(sessionId) {
+  if (typeof sessionId !== 'string') return ''
+  return sessionId.startsWith('session-') && sessionId.length > 'session-'.length
+    ? sessionId.slice('session-'.length)
+    : sessionId
+}
+
+/** Whether `targetPath` strictly resides inside `parentDir`. */
+function isPathInside(parentDir, targetPath) {
+  const base = path.resolve(parentDir)
+  const target = path.resolve(targetPath)
+  const rel = path.relative(base, target)
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+/**
+ * Clear read-only attributes before deleting. Never follows symlinks and guards
+ * recursion depth against pathological directory trees.
+ */
+function makeDeletable(target, isDir = false, maxDepth = 32) {
+  if (maxDepth < 0) return
+  try {
+    fs.chmodSync(target, isDir ? 0o700 : 0o600)
+  } catch {
+    /* absent or already writable */
+  }
+  if (!isDir) return
+  for (const entry of readDirSafe(target)) {
+    if (entry.isSymbolicLink()) continue
+    makeDeletable(path.join(target, entry.name), entry.isDirectory(), maxDepth - 1)
+  }
+}
+
+/**
+ * Safely remove one file or directory, optionally enforcing containment inside
+ * `root` and clearing Windows read-only attributes without following symlinks.
+ */
+function removePathSafe(target, { root = null, recursive = false } = {}) {
+  if (root !== null && !isPathInside(root, target)) {
+    return { removed: false, error: 'path-outside-root', missing: false }
+  }
+  let stat
+  try {
+    stat = fs.lstatSync(target)
+  } catch (error) {
+    const code = errorCode(error)
+    return { removed: false, error: code, missing: code === 'ENOENT' || code === 'ENOTDIR' }
+  }
+  const isDir = stat.isDirectory()
+  const isLink = stat.isSymbolicLink()
+  if (isDir && !recursive) {
+    return { removed: false, error: 'unexpected-directory', missing: false }
+  }
+  if (!isLink && (isDir || (stat.mode & 0o200) === 0)) {
+    makeDeletable(target, isDir)
+  }
+  const rmOptions = isDir ? { recursive: true, force: true } : { force: true }
+  try {
+    fs.rmSync(target, rmOptions)
+    return { removed: true, error: null, missing: false }
+  } catch (error) {
+    const code = errorCode(error)
+    if (!isLink && (code === 'EPERM' || code === 'EACCES')) {
+      makeDeletable(target, isDir)
+      try {
+        fs.rmSync(target, rmOptions)
+        return { removed: true, error: null, missing: false }
+      } catch (retryError) {
+        const retryCode = errorCode(retryError)
+        return { removed: false, error: retryCode, missing: retryCode === 'ENOENT' || retryCode === 'ENOTDIR' }
+      }
+    }
+    return { removed: false, error: code, missing: code === 'ENOENT' || code === 'ENOTDIR' }
+  }
+}
+
+const SETTLE_TIMEOUT = Symbol('settle-timeout')
+
+/**
+ * Await one operation for at most `ms`, reporting a timeout instead of letting it
+ * look like success. Attaches a `.catch(() => {})` on timeout so a late
+ * rejection can never trigger an unhandledRejection crash.
+ */
+async function settleWithin(start, ms) {
+  let timer = null
+  let pending = null
+  try {
+    pending = Promise.resolve(typeof start === 'function' ? start() : start)
+    const budget = Number.isFinite(ms) ? Math.max(0, ms) : 0
+    const value = await Promise.race([
+      pending,
+      new Promise((resolve) => {
+        // Never unref: the wait itself must keep the loop alive long enough to
+        // time out, otherwise an awaited call would never settle.
+        timer = setTimeout(() => resolve(SETTLE_TIMEOUT), budget)
+      }),
+    ])
+    if (value === SETTLE_TIMEOUT) {
+      pending.catch(() => {})
+      return { ok: false, timedOut: true, error: null, value: undefined }
+    }
+    return { ok: true, timedOut: false, error: null, value }
+  } catch (error) {
+    return { ok: false, timedOut: false, error, value: undefined }
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
 }
 
 /**
@@ -126,7 +247,13 @@ export { errorCode }
 export { messageOf }
 export { encodeSegment }
 export { normalizeSessionId }
+export { canonicalSessionKey }
 export { sessionIdVariants }
+export { isPathInside }
+export { makeDeletable }
+export { removePathSafe }
+export { SETTLE_TIMEOUT }
+export { settleWithin }
 export { readDirDetailed }
 export { readDirSafe }
 export { sessionsRoot }

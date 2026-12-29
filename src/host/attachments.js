@@ -5,13 +5,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { setImmediate as tickImmediate } from 'node:timers/promises'
-import { attachmentsRoot, encodeSegment, errorCode, readDirDetailed, readDirSafe, sessionIdVariants } from './core.js'
-import { findSessionDirsDetailed, readLogTextFromDir, sessionLogScan } from './logs.js'
+import { attachmentsRoot, encodeSegment, errorCode, readDirDetailed, readDirSafe, removePathSafe, sessionIdVariants } from './core.js'
+import { collectLogHashesFromDir, findSessionDirsDetailed, sessionLogScan } from './logs.js'
 
 /** A blob younger than this may belong to a turn that is still settling (or another live session). */
 const ATTACHMENT_MIN_AGE_MS = 30 * 60 * 1000
 /** Overall budget for the cross-session reference scan; past it the GC is skipped. */
 const REFERENCE_SCAN_BUDGET_MS = 20000
+/** Yield to the event loop after inspecting this many attachment entries. */
+const BLOB_YIELD_INTERVAL = 64
+const HEX2 = /^[0-9a-f]{2}$/
 
 /**
  * The attachment references (`sha256:<64 hex>`) carried by a session's own log.
@@ -24,10 +27,9 @@ function sessionAttachmentHashes(sessionId) {
   if (!dirs.complete) return null
   const hashes = new Set()
   for (const dir of dirs.found) {
-    const log = readLogTextFromDir(dir)
+    const log = collectLogHashesFromDir(dir)
     if (!log.complete) return null
-    if (!log.sawLog) continue
-    for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) hashes.add(match[1])
+    for (const hash of log.hashes) hashes.add(hash)
   }
   return hashes
 }
@@ -37,20 +39,26 @@ function sessionAttachmentHashes(sessionId) {
  * the scan could not complete (unreadable directory / timeout / undecodable log):
  * nothing may be deleted then, because "absent from a partial scan" does not
  * prove "unreferenced".
+ *
+ * When `targetHashes` is a `Set`, scanning stops early as soon as every hash in
+ * `targetHashes` has been proven referenced by another session.
  */
-async function referencedAttachmentHashes(excludeNames, budgetMs) {
+async function referencedAttachmentHashes(excludeNames, budgetMs, targetHashes = null) {
   const scan = sessionLogScan()
   if (!scan.complete) return null
   const referenced = new Set()
+  const filterByTarget = targetHashes instanceof Set
+  if (filterByTarget && targetHashes.size === 0) return referenced
   const deadline = Date.now() + budgetMs
   const exclude = new Set(excludeNames)
   for (const entry of scan.dirs) {
     if (Date.now() > deadline) return null
     if (exclude.has(entry.name)) continue
-    const log = readLogTextFromDir(entry.dir)
+    const log = collectLogHashesFromDir(entry.dir, { targetSet: targetHashes })
     if (!log.complete) return null
-    if (log.sawLog) {
-      for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
+    for (const hash of log.hashes) {
+      referenced.add(hash)
+      if (filterByTarget && referenced.size === targetHashes.size) return referenced
     }
     // Yield between session logs so a large history cannot starve the event loop.
     await tickImmediate()
@@ -84,53 +92,55 @@ function attachmentBlobPaths(hash) {
   ]
 }
 
-/** Whether every existing blob path for one hash is old enough to delete. */
+/**
+ * Youngest age across every existing blob path for one hash. For directory
+ * blobs (`files/<xx>/<hash>`), non-symlink descendants are inspected too so a
+ * recently updated alias file protects the blob. Non-absent stat/read errors
+ * fail closed (return `0`, i.e. fresh).
+ */
 function attachmentBlobAgeMs(hash) {
+  const now = Date.now()
   let youngest = null
-  for (const target of attachmentBlobPaths(hash)) {
+  const recordMtime = (mtimeMs) => {
+    const age = now - mtimeMs
+    if (youngest === null || age < youngest) youngest = age
+  }
+  const inspect = (target, depth) => {
+    let stat
     try {
-      const age = Date.now() - fs.lstatSync(target).mtimeMs
-      if (youngest === null || age < youngest) youngest = age
-    } catch {
-      /* absent path */
+      stat = fs.lstatSync(target)
+    } catch (error) {
+      const code = errorCode(error)
+      if (code === 'ENOENT' || code === 'ENOTDIR') return true
+      youngest = 0
+      return false
     }
+    recordMtime(stat.mtimeMs)
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return true
+    if (depth <= 0) {
+      youngest = 0
+      return false
+    }
+    const listing = readDirDetailed(target)
+    if (!listing.ok) {
+      youngest = 0
+      return false
+    }
+    for (const entry of listing.entries) {
+      if (entry.isSymbolicLink()) continue
+      if (!inspect(path.join(target, entry.name), depth - 1)) return false
+    }
+    return true
+  }
+  for (const target of attachmentBlobPaths(hash)) {
+    if (!inspect(target, 16)) return 0
   }
   return youngest
 }
 
-/**
- * Clear the read-only attribute before deleting. dsh-attachment-local publishes
- * immutable objects with `chmod 0o444`, which is the Windows read-only attribute,
- * and Node 24's `fs.rmSync` reports EPERM for such files. Best-effort: the
- * following rm reports the real outcome.
- */
-function makeDeletable(target, isDir = false) {
-  try {
-    fs.chmodSync(target, isDir ? 0o700 : 0o600)
-  } catch {
-    /* absent or already writable */
-  }
-  if (!isDir) return
-  for (const entry of readDirSafe(target)) {
-    // Never follow symlinks: chmodSync on a symlink would alter permissions outside attachments.
-    if (entry.isSymbolicLink()) continue
-    makeDeletable(path.join(target, entry.name), entry.isDirectory())
-  }
-}
-
-/** Remove one blob path after clearing the read-only attribute. */
+/** Remove one blob path inside attachmentsRoot after clearing read-only attributes. */
 function removeBlobPath(target) {
-  try {
-    const stat = fs.lstatSync(target)
-    const isDir = stat.isDirectory()
-    if (!stat.isSymbolicLink()) makeDeletable(target, isDir)
-    if (isDir) fs.rmSync(target, { recursive: true, force: true })
-    else fs.rmSync(target, { force: true })
-    return { removed: true, error: null, missing: false }
-  } catch (error) {
-    const code = errorCode(error)
-    return { removed: false, error: code, missing: code === 'ENOENT' || code === 'ENOTDIR' }
-  }
+  return removePathSafe(target, { root: attachmentsRoot(), recursive: true })
 }
 
 function removeAttachmentBlob(hash) {
@@ -187,7 +197,7 @@ async function gcSessionAttachments(sessionId, hashes) {
     for (const variant of sessionIdVariants(sessionId)) {
       try { excludeNames.push(encodeSegment(variant)) } catch { /* skip empty */ }
     }
-    referenced = await referencedAttachmentHashes(excludeNames, REFERENCE_SCAN_BUDGET_MS)
+    referenced = await referencedAttachmentHashes(excludeNames, REFERENCE_SCAN_BUDGET_MS, hashes)
   } catch {
     result.skipped = true
     return result
@@ -250,7 +260,7 @@ async function gcOrphanAttachments({ dryRun = false } = {}) {
       report.reason = 'reference scan budget exhausted'
       return report
     }
-    const log = readLogTextFromDir(entry.dir)
+    const log = collectLogHashesFromDir(entry.dir)
     if (!log.complete) {
       report.skipped = true
       report.reason = `log not fully readable: ${entry.name}`
@@ -258,11 +268,12 @@ async function gcOrphanAttachments({ dryRun = false } = {}) {
     }
     if (log.sawLog) {
       report.scannedLogs += 1
-      for (const match of log.text.matchAll(/sha256:([0-9a-f]{64})/g)) referenced.add(match[1])
+      for (const hash of log.hashes) referenced.add(hash)
     }
     await tickImmediate()
   }
   report.referenced = referenced.size
+  let inspected = 0
   for (const sub of BLOB_DIRS) {
     const base = path.join(attachmentsRoot(), sub)
     const baseRead = readDirDetailed(base)
@@ -271,7 +282,7 @@ async function gcOrphanAttachments({ dryRun = false } = {}) {
       continue
     }
     for (const prefixDir of baseRead.entries) {
-      if (!prefixDir.isDirectory()) continue
+      if (!prefixDir.isDirectory() || !HEX2.test(prefixDir.name)) continue
       const prefixPath = path.join(base, prefixDir.name)
       const prefixRead = readDirDetailed(prefixPath)
       if (!prefixRead.ok) {
@@ -280,7 +291,9 @@ async function gcOrphanAttachments({ dryRun = false } = {}) {
       }
       for (const blob of prefixRead.entries) {
         report.blobs += 1
-        if (!HEX64.test(blob.name)) continue
+        inspected += 1
+        if (inspected % BLOB_YIELD_INTERVAL === 0) await tickImmediate()
+        if (!HEX64.test(blob.name) || !blob.name.startsWith(prefixDir.name)) continue
         if (referenced.has(blob.name)) continue
         const target = path.join(prefixPath, blob.name)
         const age = attachmentBlobAgeMs(blob.name)

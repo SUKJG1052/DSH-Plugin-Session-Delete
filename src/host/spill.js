@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { readDirSafe, sessionIdVariants } from './core.js'
+import { readDirSafe, removePathSafe, sessionIdVariants } from './core.js'
 
 /** Hex sha256 of a string (the spill backend names session dirs by its prefix). */
 function sha256Hex(value) {
@@ -22,7 +22,7 @@ function sha256Hex(value) {
  * mints a fresh root per launch.
  */
 
-const SPILL_ROOT_RE = /^dsh-spill-[A-Za-z0-9]{6}$/
+const SPILL_ROOT_RE = /^dsh-spill-[A-Za-z0-9_-]{6}$/
 
 function removeSpillDirs(ctx, sessionId) {
   const hashes = [...new Set(sessionIdVariants(sessionId).map((variant) => sha256Hex(variant).slice(0, 12)))]
@@ -44,8 +44,8 @@ function removeSpillDirs(ctx, sessionId) {
       const dir = path.join(root, `session-${hash}`)
       try {
         if (fs.lstatSync(dir).isDirectory()) {
-          fs.rmSync(dir, { recursive: true, force: true })
-          removed += 1
+          const outcome = removePathSafe(dir, { root, recursive: true })
+          if (outcome.removed) removed += 1
         }
       } catch {
         /* absent */
