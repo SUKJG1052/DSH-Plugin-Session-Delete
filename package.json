@@ -1,7 +1,7 @@
 {
   "name": "@sukjg1052/dsh-plugin-session-delete",
-  "version": "2.7.1",
-  "description": "在 DeepSeek Harness 界面里彻底删除会话：会话头部垃圾桶按钮与侧栏「…」菜单项，删除前需勾选风险确认。\nDelete a session from the DeepSeek Harness UI: header trash button and sidebar menu item, both behind a risk-consent dialog.",
+  "version": "2.7.2",
+  "description": "[已停更 / EOL] DeepSeek Harness 0.4.1 起已原生支持永久删除会话，本最终版仅保留给 0.3.0-rc.2 ~ 0.4.0 旧版使用。\n[Archived / EOL] Native session deletion is built into DeepSeek Harness 0.4.1+; this final release is retained only for legacy DSH 0.3.0-rc.2 – 0.4.0.",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -22,7 +22,7 @@
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": "^0.3.0-rc.2 || ^0.4.0-alpha.1"
+    "dsh": "^0.3.0-rc.2 || >=0.4.0-alpha.1 <0.4.1-0"
   },
   "main": "src/index.js",
   "exports": {

@@ -606,31 +606,25 @@ describe('评审修复回归：活会话释放与租约证据', { concurrency: f
 })
 
 describe('评审修复回归：运行时形状与版本断言', { concurrency: false }, () => {
-  test('package.json 的 engines.dsh 同时覆盖 0.3.x 与 0.4.x，不再写死精确版本', () => {
+  test('package.json 的 engines.dsh 覆盖 0.3.x 与 0.4.0，并在 0.4.1 起自动拦截', () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-    // Two caret ranges OR'd together. Caret on a pre-1.0 minor expands to
-    // >=lower <next-minor-0, so this is >=0.3.0-rc.2 <0.4.0-0 ||
-    // >=0.4.0-alpha.1 <0.5.0-0: the whole 0.3 line plus the whole 0.4 line.
+    // Two ranges OR'd together:
+    //   1) ^0.3.0-rc.2                 → >=0.3.0-rc.2 <0.4.0-0 (0.3.x line)
+    //   2) >=0.4.0-alpha.1 <0.4.1-0    → 0.4.0 prereleases + 0.4.0 stable only
     //
-    // Both bounds must copy their release verbatim, prerelease suffix
-    // included: a bare ^0.4.0 would reject the 0.4.0-alpha.1 runtime, because
-    // a prerelease only matches a range whose comparator carries a
-    // prerelease on the same [major, minor, patch] tuple.
+    // DSH 0.4.1 (verified on 0.4.1-alpha.2) ships native session deletion in
+    // the sidebar menu, confirmation dialog and WorkspaceRegistry.deleteSession.
+    // Capping the upper bound at <0.4.1-0 ensures DSH rejects this EOL plugin
+    // automatically on 0.4.1-alpha.x and 0.4.1+ instead of showing duplicate
+    // delete menu entries.
     //
-    // The `||` is intentional here and is the one place this repo allows it:
-    // two adjacent major lines cannot be expressed as one contiguous range
-    // without relying on DSH's includePrerelease evaluation. DSH does pass
-    // includePrerelease: true (dsh-app-boot/src/plugin-compatibility.ts), so a
-    // single ">=0.3.0-rc.2 <0.5.0-0" would also work *inside DSH* — this form
-    // additionally reads correctly under plain SemVer.
-    //
-    // The runtime shape checks in live-session remain the safety boundary for
-    // the one private capability the feature needs.
-    assert.equal(pkg.engines?.dsh, '^0.3.0-rc.2 || ^0.4.0-alpha.1')
-    // Guard the bound semantics rather than just the literal string.
-    for (const part of pkg.engines.dsh.split('||').map((s) => s.trim())) {
-      assert.match(part, /^\^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/, `each range must keep its prerelease suffix: ${part}`)
-    }
+    // Both lower bounds keep their prerelease suffix verbatim so plain SemVer
+    // and DSH's `includePrerelease: true` evaluation agree on every version.
+    assert.equal(pkg.engines?.dsh, '^0.3.0-rc.2 || >=0.4.0-alpha.1 <0.4.1-0')
+    const parts = pkg.engines.dsh.split('||').map((s) => s.trim())
+    assert.equal(parts.length, 2)
+    assert.match(parts[0], /^\^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/, `0.3 range must keep its prerelease suffix: ${parts[0]}`)
+    assert.match(parts[1], /^>=\d+\.\d+\.\d+-[0-9A-Za-z.-]+\s+<\d+\.\d+\.\d+-0$/, `0.4 range must bound lower prerelease and upper -0 cap: ${parts[1]}`)
   })
 
   test('sessions 服务存在但缺少 get：在删除前报 live-state-unknown', async () => {

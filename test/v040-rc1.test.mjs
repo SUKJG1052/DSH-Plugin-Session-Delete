@@ -227,14 +227,25 @@ function cmpSemver(a, b) {
   return 0
 }
 
-function satisfiesCaretWithPrerelease(runtimeVersion, range) {
+function satisfiesRangeWithPrerelease(runtimeVersion, range) {
   const v = parseSemver(runtimeVersion)
   return range.split('||').some((part) => {
-    const trimmed = part.trim()
-    assert.ok(trimmed.startsWith('^'), `expected caret range, got ${trimmed}`)
-    const lower = parseSemver(trimmed.slice(1))
-    const upper = { major: lower.major === 0 ? 0 : lower.major + 1, minor: lower.major === 0 ? lower.minor + 1 : 0, patch: 0, pre: [0] }
-    return cmpSemver(v, lower) >= 0 && cmpSemver(v, upper) < 0
+    const tokens = part.trim().split(/\s+/).filter(Boolean)
+    assert.ok(tokens.length > 0, `empty range branch in ${range}`)
+    return tokens.every((token) => {
+      if (token.startsWith('^')) {
+        const lower = parseSemver(token.slice(1))
+        const upper = { major: lower.major === 0 ? 0 : lower.major + 1, minor: lower.major === 0 ? lower.minor + 1 : 0, patch: 0, pre: [0] }
+        return cmpSemver(v, lower) >= 0 && cmpSemver(v, upper) < 0
+      }
+      if (token.startsWith('>=')) {
+        return cmpSemver(v, parseSemver(token.slice(2))) >= 0
+      }
+      if (token.startsWith('<')) {
+        return cmpSemver(v, parseSemver(token.slice(1))) < 0
+      }
+      assert.fail(`unsupported comparator token: ${token}`)
+    })
   })
 }
 
@@ -704,16 +715,21 @@ describe('DSH 0.4.0-rc.1: client localStorage keys & contentWidth protection', (
   })
 })
 
-describe('DSH 0.4.0-rc.1: engines.dsh compatibility gate', () => {
-  test('12) package.json version is 2.7.1 and engines.dsh admits 0.4.0-rc.1 while rejecting 0.5.0', () => {
+describe('DSH 0.4.0-rc.1 & EOL cap: engines.dsh compatibility gate', () => {
+  test('12) package.json version is 2.7.2 and engines.dsh admits 0.3.0-rc.2 – 0.4.0 while rejecting 0.4.1-alpha+ and 0.5.0', () => {
     const pkg = JSON.parse(readFileSync(PKG_PATH, 'utf8'))
-    assert.equal(pkg.version, '2.7.1')
-    assert.equal(pkg.engines.dsh, '^0.3.0-rc.2 || ^0.4.0-alpha.1')
-    assert.equal(satisfiesCaretWithPrerelease('0.3.0-rc.2', pkg.engines.dsh), true)
-    assert.equal(satisfiesCaretWithPrerelease('0.4.0-alpha.1', pkg.engines.dsh), true)
-    assert.equal(satisfiesCaretWithPrerelease('0.4.0-rc.1', pkg.engines.dsh), true)
-    assert.equal(satisfiesCaretWithPrerelease('0.4.0', pkg.engines.dsh), true)
-    assert.equal(satisfiesCaretWithPrerelease('0.5.0', pkg.engines.dsh), false)
-    assert.equal(satisfiesCaretWithPrerelease('0.5.0-alpha.1', pkg.engines.dsh), false)
+    assert.equal(pkg.version, '2.7.2')
+    assert.equal(pkg.engines.dsh, '^0.3.0-rc.2 || >=0.4.0-alpha.1 <0.4.1-0')
+    assert.equal(satisfiesRangeWithPrerelease('0.3.0-rc.1', pkg.engines.dsh), false)
+    assert.equal(satisfiesRangeWithPrerelease('0.3.0-rc.2', pkg.engines.dsh), true)
+    assert.equal(satisfiesRangeWithPrerelease('0.3.9', pkg.engines.dsh), true)
+    assert.equal(satisfiesRangeWithPrerelease('0.4.0-alpha.1', pkg.engines.dsh), true)
+    assert.equal(satisfiesRangeWithPrerelease('0.4.0-rc.1', pkg.engines.dsh), true)
+    assert.equal(satisfiesRangeWithPrerelease('0.4.0', pkg.engines.dsh), true)
+    assert.equal(satisfiesRangeWithPrerelease('0.4.1-alpha.1', pkg.engines.dsh), false)
+    assert.equal(satisfiesRangeWithPrerelease('0.4.1-alpha.2', pkg.engines.dsh), false)
+    assert.equal(satisfiesRangeWithPrerelease('0.4.1', pkg.engines.dsh), false)
+    assert.equal(satisfiesRangeWithPrerelease('0.5.0', pkg.engines.dsh), false)
+    assert.equal(satisfiesRangeWithPrerelease('0.5.0-alpha.1', pkg.engines.dsh), false)
   })
 })
